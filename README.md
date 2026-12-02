@@ -31,7 +31,7 @@ SESSION_SECRET=любая_строка
 3. Импортировать схему и демо-данные:
 
 ```bash
-mysql -h <DB_HOST> -P <DB_PORT> -u <DB_USER> -p <DB_NAME> < database.sql
+mariadb -h <DB_HOST> -P <DB_PORT> -u <DB_USER> -p <DB_NAME> < database.sql
 ```
 
 Скрипт создаёт таблицы заново, поэтому все старые данные проекта будут удалены.
