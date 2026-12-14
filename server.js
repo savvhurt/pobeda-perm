@@ -3,6 +3,7 @@ const express = require('express');
 const session = require('express-session');
 const bcrypt = require('bcrypt');
 const mysql = require('mysql2/promise');
+const nodemailer = require('nodemailer');
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
@@ -27,13 +28,25 @@ const db = mysql.createPool({
   port: Number(process.env.DB_PORT || 3306)
 });
 
-function clean(value, max) {
-  if (typeof value !== 'string') return '';
-  return value.trim().slice(0, max || 500);
+// настройка почты для восстановления пароля
+let mailer = null;
+if (process.env.SMTP_HOST) {
+  mailer = nodemailer.createTransport({
+    host: process.env.SMTP_HOST,
+    port: Number(process.env.SMTP_PORT || 587),
+    secure: false,
+    auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS }
+  });
 }
 
-function bool(value) {
-  return value === true || value === 1 || value === '1' || value === 'on' || value === 'true';
+// случайная строка из букв и цифр (пароль, гостевая заявка)
+function randomString(length) {
+  const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
+  let out = '';
+  for (let i = 0; i < length; i++) {
+    out += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return out;
 }
 
 function isEmail(value) {
@@ -48,18 +61,8 @@ function isTime(value) {
   return /^([01]\d|2[0-3]):[0-5]\d$/.test(value);
 }
 
-function randomToken(length) {
-  const size = length || 32;
-  const alphabet = 'abcdefghijklmnopqrstuvwxyz0123456789';
-  let out = '';
-  while (out.length < size) {
-    out += alphabet.charAt(Math.floor(Math.random() * alphabet.length));
-  }
-  return out.slice(0, size);
-}
-
 function normalizeDate(value) {
-  const v = clean(value, 20);
+  const v = String(value || '').trim();
   if (/^\d{4}-\d{2}-\d{2}$/.test(v)) {
     const parts = v.split('-');
     return parts[2] + '.' + parts[1] + '.' + parts[0];
@@ -97,6 +100,16 @@ async function getUser(id) {
   return rows[0] || null;
 }
 
+// сохраняю обращение в базу
+async function saveFeedback(req, name, email, message) {
+  const user = await currentUser(req);
+  const ip = String(req.ip || '').slice(0, 64);
+  await db.query(
+    'INSERT INTO feedback (user_id, name, email, message, ip, url, consent) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    [user ? user.id : null, name, email, message, ip, '/contacts/', 1]
+  );
+}
+
 async function requireAuth(req, res, next) {
   const user = await currentUser(req);
   if (!user) return res.status(401).json({ ok: false, error: 'Требуется авторизация' });
@@ -123,14 +136,14 @@ app.use(session({
 
 // регистрирую нового пользователя
 app.post('/api/auth/register', async (req, res) => {
-  const login = clean(req.body.login, 64);
-  const email = clean(req.body.email, 190).toLowerCase();
-  const password = typeof req.body.password === 'string' ? req.body.password : '';
-  const fullName = clean(req.body.full_name, 190);
-  const phone = clean(req.body.phone, 40);
-  const address = clean(req.body.address, 255);
-  const premises = clean(req.body.premises, 40);
-  const accountNumber = clean(req.body.account_number, 64);
+  const login = String(req.body.login || '').trim();
+  const email = String(req.body.email || '').trim().toLowerCase();
+  const password = req.body.password || '';
+  const fullName = String(req.body.full_name || '').trim();
+  const phone = String(req.body.phone || '').trim();
+  const address = String(req.body.address || '').trim();
+  const premises = String(req.body.premises || '').trim();
+  const accountNumber = String(req.body.account_number || '').trim();
 
   if (!/^[a-zA-Z0-9_.-]{3,64}$/.test(login)) {
     return res.status(400).json({ ok: false, error: 'Логин: 3–64 символа, латиница, цифры, . _ -' });
@@ -140,7 +153,7 @@ app.post('/api/auth/register', async (req, res) => {
     return res.status(400).json({ ok: false, error: 'Пароль должен содержать от 6 до 72 символов' });
   }
   if (phone && !isPhone(phone)) return res.status(400).json({ ok: false, error: 'Некорректный телефон' });
-  if (!bool(req.body.consent)) {
+  if (!(req.body.consent === true || req.body.consent === 'on')) {
     return res.status(400).json({ ok: false, error: 'Необходимо согласие на обработку персональных данных' });
   }
 
@@ -165,8 +178,8 @@ app.post('/api/auth/register', async (req, res) => {
 
 // вхожу в личный кабинет
 app.post('/api/auth/login', async (req, res) => {
-  const login = clean(req.body.login, 190);
-  const password = typeof req.body.password === 'string' ? req.body.password : '';
+  const login = String(req.body.login || '').trim();
+  const password = req.body.password || '';
   if (!login || !password) {
     return res.status(400).json({ ok: false, error: 'Введите логин и пароль' });
   }
@@ -180,7 +193,7 @@ app.post('/api/auth/login', async (req, res) => {
   if (!match) return res.status(401).json({ ok: false, error: 'Неверный логин или пароль' });
 
   req.session.userId = user.id;
-  if (bool(req.body.remember)) {
+  if (req.body.remember === true || req.body.remember === 'on') {
     req.session.cookie.maxAge = 30 * 24 * 60 * 60 * 1000;
   }
 
@@ -201,58 +214,47 @@ app.get('/api/auth/me', async (req, res) => {
   return res.json({ authenticated: true, user: userInfo(user) });
 });
 
-// создаю токен для восстановления пароля
+// восстанавливаю пароль и отправляю новый на email
 app.post('/api/auth/forgot', async (req, res) => {
-  const login = clean(req.body.login, 190);
+  const login = String(req.body.login || '').trim();
   if (!login) return res.status(400).json({ ok: false, error: 'Укажите логин или e-mail' });
 
-  const result = await db.query('SELECT id FROM users WHERE login = ? OR email = ? LIMIT 1', [login, login.toLowerCase()]);
-  const rows = result[0];
-  if (!rows.length) {
-    return res.json({ ok: true, message: 'Если такая учётная запись существует, инструкция будет отправлена.' });
-  }
-
-  const token = randomToken(40);
-  const tokenHash = await bcrypt.hash(token, 10);
-  await db.query(
-    'INSERT INTO password_resets (user_id, token_hash, expires_at) VALUES (?, ?, DATE_ADD(NOW(), INTERVAL 15 MINUTE))',
-    [rows[0].id, tokenHash]
-  );
-
-  return res.json({
-    ok: true,
-    message: 'Токен восстановления создан. В демо-режиме он показан на экране.',
-    token,
-    expires_in: 900
-  });
-});
-
-// меняю пароль по токену
-app.post('/api/auth/reset', async (req, res) => {
-  const token = clean(req.body.token, 128);
-  const password = typeof req.body.password === 'string' ? req.body.password : '';
-  if (!token) return res.status(400).json({ ok: false, error: 'Не указан токен' });
-  if (password.length < 6 || password.length > 72) {
-    return res.status(400).json({ ok: false, error: 'Пароль должен содержать от 6 до 72 символов' });
-  }
-
   const result = await db.query(
-    'SELECT id, user_id, token_hash FROM password_resets WHERE used = 0 AND expires_at > NOW() ORDER BY id DESC LIMIT 100'
+    'SELECT id, email FROM users WHERE login = ? OR email = ? LIMIT 1',
+    [login, login.toLowerCase()]
   );
-  const rows = result[0];
-  let resetRow = null;
-  for (let i = 0; i < rows.length; i++) {
-    if (rows[i].token_hash && (await bcrypt.compare(token, rows[i].token_hash))) {
-      resetRow = rows[i];
-      break;
-    }
+  const user = result[0][0];
+  if (!user) {
+    return res.json({ ok: true, message: 'Если такая учётная запись существует, письмо будет отправлено.' });
   }
-  if (!resetRow) return res.status(400).json({ ok: false, error: 'Токен недействителен или истёк' });
 
-  const hash = await bcrypt.hash(password, 10);
-  await db.query('UPDATE users SET password_hash = ? WHERE id = ?', [hash, resetRow.user_id]);
-  await db.query('UPDATE password_resets SET used = 1 WHERE id = ?', [resetRow.id]);
-  return res.json({ ok: true, message: 'Пароль изменён. Теперь можно войти.' });
+  const newPassword = randomString(10);
+  const hash = await bcrypt.hash(newPassword, 10);
+  await db.query('UPDATE users SET password_hash = ? WHERE id = ?', [hash, user.id]);
+
+  // если SMTP не настроен, показываю пароль прямо в окне (демо-режим)
+  if (!mailer) {
+    console.log('Демо-режим. Новый пароль для ' + user.email + ': ' + newPassword);
+    return res.json({
+      ok: true,
+      message: 'Почта не настроена, поэтому пароль показан здесь.',
+      demo_password: newPassword
+    });
+  }
+
+  try {
+    await mailer.sendMail({
+      from: process.env.SMTP_FROM || process.env.SMTP_USER,
+      to: user.email,
+      subject: 'Восстановление пароля — УК «Победа»',
+      text: 'Здравствуйте! Новый пароль для входа: ' + newPassword
+    });
+  } catch (error) {
+    console.log(error);
+    return res.status(500).json({ ok: false, error: 'Не удалось отправить письмо' });
+  }
+
+  return res.json({ ok: true, message: 'Новый пароль отправлен на ' + user.email });
 });
 
 // получаю данные личного кабинета
@@ -291,12 +293,12 @@ app.get('/api/account', requireAuth, async (req, res) => {
 app.put('/api/account', requireAuth, async (req, res) => {
   const user = req.user;
 
-  const fullName = clean(req.body.full_name, 190);
-  const phone = clean(req.body.phone, 40);
-  const email = clean(req.body.email, 190).toLowerCase();
-  const address = clean(req.body.address, 255);
-  const premises = clean(req.body.premises, 40);
-  const accountNumber = clean(req.body.account_number, 64);
+  const fullName = String(req.body.full_name || '').trim();
+  const phone = String(req.body.phone || '').trim();
+  const email = String(req.body.email || '').trim().toLowerCase();
+  const address = String(req.body.address || '').trim();
+  const premises = String(req.body.premises || '').trim();
+  const accountNumber = String(req.body.account_number || '').trim();
 
   if (email && !isEmail(email)) return res.status(400).json({ ok: false, error: 'Некорректный e-mail' });
   if (phone && !isPhone(phone)) return res.status(400).json({ ok: false, error: 'Некорректный телефон' });
@@ -406,7 +408,7 @@ app.get('/api/meters', requireAuth, async (req, res) => {
 
 // сохраняю новые показания счётчика
 app.post('/api/meters', requireAuth, async (req, res) => {
-  const type = clean(req.body.type, 20);
+  const type = String(req.body.type || '').trim();
   if (!METER_LABELS[type]) {
     return res.status(400).json({ ok: false, error: 'Неизвестный тип счётчика' });
   }
@@ -419,7 +421,7 @@ app.post('/api/meters', requireAuth, async (req, res) => {
 
   const now = new Date();
   const defaultPeriod = String(now.getMonth() + 1).padStart(2, '0') + '.' + now.getFullYear();
-  const period = clean(req.body.period, 20) || defaultPeriod;
+  const period = String(req.body.period || '').trim() || defaultPeriod;
   if (!/^\d{2}\.\d{4}$/.test(period)) {
     return res.status(400).json({ ok: false, error: 'Некорректный период' });
   }
@@ -452,7 +454,7 @@ app.post('/api/meters', requireAuth, async (req, res) => {
         req.session.userId,
         req.user.account_number,
         type,
-        latestRows.length ? latestRows[0].serial : clean(req.body.serial, 64),
+        latestRows.length ? latestRows[0].serial : String(req.body.serial || '').trim(),
         previousValue,
         currentValue,
         period
@@ -474,7 +476,7 @@ app.get('/api/payments', requireAuth, async (req, res) => {
 // провожу демонстрационный платёж
 app.post('/api/payments', requireAuth, async (req, res) => {
   const allowed = ['MAIN', 'FINES_MAIN', 'OVERHAUL', 'FINES_OVERHAUL'];
-  const receiptType = clean(req.body.receipt_type, 20).toUpperCase();
+  const receiptType = String(req.body.receipt_type || '').trim().toUpperCase();
   if (!allowed.includes(receiptType)) {
     return res.status(400).json({ ok: false, error: 'Некорректный тип квитанции' });
   }
@@ -525,11 +527,11 @@ app.get('/api/subscriptions', requireAuth, async (req, res) => {
 
 // включаю или выключаю подписку
 app.post('/api/subscriptions', requireAuth, async (req, res) => {
-  const channel = clean(req.body.channel, 10);
+  const channel = String(req.body.channel || '').trim();
   if (channel !== 'email' && channel !== 'sms') {
     return res.status(400).json({ ok: false, error: 'Неизвестный канал подписки' });
   }
-  const enabled = bool(req.body.enabled) ? 1 : 0;
+  const enabled = (req.body.enabled === true || req.body.enabled === 'on') ? 1 : 0;
 
   const existingResult = await db.query(
     'SELECT id FROM subscriptions WHERE user_id = ? AND channel = ? LIMIT 1',
@@ -554,16 +556,16 @@ app.post('/api/subscriptions', requireAuth, async (req, res) => {
 app.post('/api/requests', async (req, res) => {
   const user = await currentUser(req);
 
-  const address = clean(req.body.address, 255);
-  const premises = clean(req.body.premises, 40);
-  const accountNumber = clean(req.body.account_number, 64);
-  const description = clean(req.body.description, 5000);
-  const contactPerson = clean(req.body.contact_person, 190);
-  const phone = clean(req.body.phone, 40);
-  const email = clean(req.body.email, 190).toLowerCase();
+  const address = String(req.body.address || '').trim();
+  const premises = String(req.body.premises || '').trim();
+  const accountNumber = String(req.body.account_number || '').trim();
+  const description = String(req.body.description || '').trim();
+  const contactPerson = String(req.body.contact_person || '').trim();
+  const phone = String(req.body.phone || '').trim();
+  const email = String(req.body.email || '').trim().toLowerCase();
   const desiredDate = normalizeDate(req.body.desired_date);
-  const timeFrom = clean(req.body.time_from, 10);
-  const timeTo = clean(req.body.time_to, 10);
+  const timeFrom = String(req.body.time_from || '').trim();
+  const timeTo = String(req.body.time_to || '').trim();
 
   if (!address) return res.status(400).json({ ok: false, error: 'Укажите адрес' });
   if (!accountNumber) return res.status(400).json({ ok: false, error: 'Укажите лицевой счёт' });
@@ -576,14 +578,14 @@ app.post('/api/requests', async (req, res) => {
   if (timeFrom && timeTo && timeTo <= timeFrom) {
     return res.status(400).json({ ok: false, error: 'Время «по» должно быть позже времени «с»' });
   }
-  if (!bool(req.body.consent)) {
+  if (!(req.body.consent === true || req.body.consent === 'on')) {
     return res.status(400).json({ ok: false, error: 'Необходимо согласие на обработку персональных данных' });
   }
 
   let guestToken = null;
   if (!user) {
-    const supplied = clean(req.body.guest_token, 64);
-    guestToken = /^[a-zA-Z0-9]{16,64}$/.test(supplied) ? supplied : randomToken(32);
+    const supplied = String(req.body.guest_token || '').trim();
+    guestToken = /^[a-zA-Z0-9]{16,64}$/.test(supplied) ? supplied : randomString(32);
   }
 
   const insertResult = await db.query(
@@ -630,7 +632,7 @@ app.get('/api/requests', requireAuth, async (req, res) => {
 
 // получаю заявки гостя по токену
 app.get('/api/requests/guest', async (req, res) => {
-  const token = clean(req.query.token, 64);
+  const token = String(req.query.token || '').trim();
   if (!/^[a-zA-Z0-9]{16,64}$/.test(token)) {
     return res.status(400).json({ ok: false, error: 'Некорректный токен' });
   }
@@ -640,7 +642,7 @@ app.get('/api/requests/guest', async (req, res) => {
 
 // получаю все заявки для админа
 app.get('/api/admin/requests', requireAdmin, async (req, res) => {
-  const status = clean(req.query.status, 20);
+  const status = String(req.query.status || '').trim();
   const params = [];
   let where = '';
 
@@ -659,7 +661,7 @@ app.get('/api/admin/requests', requireAdmin, async (req, res) => {
 // меняю статус заявки
 app.patch('/api/admin/requests/:id', requireAdmin, async (req, res) => {
   const id = Number(req.params.id);
-  const status = clean(req.body.status, 20);
+  const status = String(req.body.status || '').trim();
   if (!Number.isInteger(id) || id < 1) {
     return res.status(400).json({ ok: false, error: 'Некорректный id' });
   }
@@ -682,10 +684,10 @@ app.get('/api/admin/feedback', requireAdmin, async (req, res) => {
 
 // отправляю обратную связь
 app.post('/api/feedback', async (req, res) => {
-  const name = clean(req.body.name, 190);
-  const email = clean(req.body.email, 190).toLowerCase();
-  const message = clean(req.body.message, 5000);
-  const consent = bool(req.body.consent);
+  const name = String(req.body.name || '').trim();
+  const email = String(req.body.email || '').trim().toLowerCase();
+  const message = String(req.body.message || '').trim();
+  const consent = req.body.consent === true || req.body.consent === 'on';
 
   if (!name || !message || !isEmail(email) || !consent) {
     return res.status(400).json({
@@ -694,33 +696,21 @@ app.post('/api/feedback', async (req, res) => {
     });
   }
 
-  const user = await currentUser(req);
-  const ip = (req.ip || '').toString().slice(0, 64);
-  await db.query(
-    'INSERT INTO feedback (user_id, name, email, message, ip, url, consent) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    [user ? user.id : null, name, email, message, ip, '/contacts/', 1]
-  );
-
+  await saveFeedback(req, name, email, message);
   return res.status(201).json({ ok: true, message: 'Сообщение отправлено' });
 });
 
 // обрабатываю форму обратной связи со страницы контактов
 app.post('/contacts/', async (req, res) => {
-  const name = clean(req.body.user_name || req.body.name, 190);
-  const email = clean(req.body.user_email || req.body.email, 190).toLowerCase();
-  const message = clean(req.body.MESSAGE || req.body.message, 5000);
+  const name = String(req.body.user_name || req.body.name || '').trim();
+  const email = String(req.body.user_email || req.body.email || '').trim().toLowerCase();
+  const message = String(req.body.MESSAGE || req.body.message || '').trim();
 
   if (!name || !message || !isEmail(email)) {
     return res.redirect('/contacts/?sent=0#feedbackForm');
   }
 
-  const user = await currentUser(req);
-  const ip = (req.ip || '').toString().slice(0, 64);
-  await db.query(
-    'INSERT INTO feedback (user_id, name, email, message, ip, url, consent) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    [user ? user.id : null, name, email, message, ip, '/contacts/', 1]
-  );
-
+  await saveFeedback(req, name, email, message);
   return res.redirect('/contacts/?sent=1#feedbackForm');
 });
 
