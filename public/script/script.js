@@ -420,7 +420,7 @@
   function openForgotModal() {
     const modal = openModal(
       '<h2>Восстановление пароля</h2>' +
-      '<p class="modal-subtitle">Укажите логин или e-mail, указанный при регистрации.</p>' +
+      '<p class="modal-subtitle">Укажите логин или e-mail, указанный при регистрации. Новый пароль придёт на e-mail.</p>' +
       '<form id="forgot-form">' +
         '<div class="field"><label>Логин или e-mail</label><input type="text" name="login" required></div>' +
         '<div class="form-message" data-error></div>' +
@@ -447,48 +447,15 @@
           if (errorBox) errorBox.textContent = (data && data.error) || 'Ошибка запроса';
           return;
         }
-        if (!data.token) {
-          result.innerHTML = '<p class="form-message success">' + escapeHtml(data.message || 'Инструкция отправлена.') + '</p>';
+        form.style.display = 'none';
+        if (data.demo_password) {
+          result.innerHTML =
+            '<p class="form-message success">' + escapeHtml(data.message) + '</p>' +
+            '<p>Новый пароль: <b>' + escapeHtml(data.demo_password) + '</b></p>';
           return;
         }
-        form.style.display = 'none';
-        result.innerHTML =
-          '<p class="form-message success">' + escapeHtml(data.message) + '</p>' +
-          '<p><b>Токен:</b> <code>' + escapeHtml(data.token) + '</code></p>' +
-          '<form id="reset-form">' +
-            '<input type="hidden" name="token" value="' + escapeHtml(data.token) + '">' +
-            '<div class="field"><label>Новый пароль</label><input type="password" name="password" required></div>' +
-            '<div class="field"><label>Повторите пароль</label><input type="password" name="password2" required></div>' +
-            '<div class="form-message" data-error></div>' +
-            '<div class="modal-actions"><button type="submit" class="btn btn-green">Сменить пароль</button></div>' +
-          '</form>';
-        const reset = $('#reset-form', result);
-        // сохраняю новый пароль
-        reset.addEventListener('submit', async function (resetEvent) {
-          resetEvent.preventDefault();
-          const resetError = $('[data-error]', reset);
-          if (resetError) resetError.textContent = '';
-          if (val(reset, 'password') !== val(reset, 'password2')) {
-            if (resetError) resetError.textContent = 'Пароли не совпадают';
-            return;
-          }
-          try {
-            const response = await fetch('/api/auth/reset', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ token: val(reset, 'token'), password: val(reset, 'password') })
-            });
-            const resetData = await response.json().catch(function () { return null; });
-            if (!response.ok) {
-              if (resetError) resetError.textContent = (resetData && resetData.error) || 'Ошибка запроса';
-              return;
-            }
-            toast(resetData.message || 'Пароль изменён');
-            openAuthModal('login');
-          } catch (resetErr) {
-            if (resetError) resetError.textContent = resetErr.message;
-          }
-        });
+        result.innerHTML = '<p class="form-message success">' +
+          escapeHtml(data.message || 'Новый пароль отправлен на e-mail.') + '</p>';
       } catch (error) {
         if (errorBox) errorBox.textContent = error.message;
       }
