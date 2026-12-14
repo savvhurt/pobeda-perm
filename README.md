@@ -6,7 +6,7 @@
 
 - Node.js + Express
 - MySQL (filess.io)
-- express-session, bcrypt, dotenv, mysql2
+- express-session, bcrypt, dotenv, mysql2, nodemailer
 
 ## Запуск
 
