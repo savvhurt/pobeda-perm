@@ -471,7 +471,7 @@
     });
   }
 
-  /* --------------------------------------------------------- personal auth */
+  // авторизация
 
   // нахожу центральную колонку
   function getMiddleColumn() {
@@ -532,7 +532,7 @@
     if (forgot) forgot.addEventListener('click', openForgotModal);
   }
 
-  /* --------------------------------------------------------- requests UI */
+  // UI заявок
 
   // рисую карточку заявки
   function requestCardHtml(request) {
@@ -1556,7 +1556,7 @@
     await loadAdminFeedback();
   }
 
-  /* ------------------------------------------------------------- search */
+  // поиск
 
   // показываю результаты поиска
   function renderSearchResults(query, index) {
