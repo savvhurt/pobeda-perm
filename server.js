@@ -110,6 +110,16 @@ async function saveFeedback(req, name, email, message) {
   );
 }
 
+// привязываю гостевые заявки к аккаунту после входа
+async function attachGuestRequests(userId, token) {
+  const guestToken = String(token || '').trim();
+  if (!/^[a-zA-Z0-9]{16,64}$/.test(guestToken)) return;
+  await db.query('UPDATE requests SET user_id = ? WHERE guest_token = ? AND user_id IS NULL', [
+    userId,
+    guestToken
+  ]);
+}
+
 async function requireAuth(req, res, next) {
   const user = await currentUser(req);
   if (!user) return res.status(401).json({ ok: false, error: 'Требуется авторизация' });
@@ -171,6 +181,7 @@ app.post('/api/auth/register', async (req, res) => {
   const userId = insertResult[0].insertId;
 
   req.session.userId = userId;
+  await attachGuestRequests(userId, req.body.guest_token);
 
   const user = await getUser(userId);
   return res.status(201).json({ ok: true, user: userInfo(user) });
@@ -196,6 +207,7 @@ app.post('/api/auth/login', async (req, res) => {
   if (req.body.remember === true || req.body.remember === 'on') {
     req.session.cookie.maxAge = 30 * 24 * 60 * 60 * 1000;
   }
+  await attachGuestRequests(user.id, req.body.guest_token);
 
   return res.json({ ok: true, user: userInfo(user) });
 });
@@ -624,6 +636,8 @@ app.post('/api/requests', async (req, res) => {
 
 // получаю заявки пользователя
 app.get('/api/requests', requireAuth, async (req, res) => {
+  // заодно привязываю гостевую заявку с этого браузера, если она есть
+  await attachGuestRequests(req.session.userId, req.query.token);
   const result = await db.query('SELECT * FROM requests WHERE user_id = ? ORDER BY id DESC LIMIT 100', [
     req.session.userId
   ]);
