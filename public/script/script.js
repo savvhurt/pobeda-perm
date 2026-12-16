@@ -13,6 +13,13 @@
     cancelled: 'Отменена'
   };
 
+  const ADMIN_ACTIONS = {
+    new: 'Новая',
+    in_progress: 'В работу',
+    done: 'Выполнена',
+    cancelled: 'Отменена'
+  };
+
   const METER_TYPES = {
     cold_water: 'Холодная вода',
     hot_water: 'Горячая вода',
@@ -257,6 +264,7 @@
       box.innerHTML =
         '<span class="user-name">' + escapeHtml(name) + '</span> · ' +
         '<a href="/personal/">Личный кабинет</a> · ' +
+        (state.user.role === 'admin' ? '<a href="/admin/">Админ-панель</a> · ' : '') +
         '<a href="#" data-logout>Выйти</a>';
     } else {
       box.innerHTML = '<a href="#" data-login>Войти</a>';
@@ -290,7 +298,8 @@
       body: JSON.stringify({
         login: val(form, 'login'),
         password: val(form, 'password'),
-        remember: !!remember
+        remember: !!remember,
+        guest_token: guestToken()
       })
     });
     const data = await response.json().catch(function () { return null; });
@@ -388,7 +397,7 @@
                 'login', 'email', 'password', 'full_name',
                 'phone', 'address', 'premises', 'account_number'
               ]),
-              { consent: true }
+              { consent: true, guest_token: guestToken() }
             ))
           });
           const data = await response.json().catch(function () { return null; });
@@ -567,6 +576,12 @@
     }
   }
 
+  // ссылка на мои заявки (с гостевым токеном этого браузера)
+  function myRequestsUrl() {
+    const token = guestToken();
+    return token ? '/api/requests?token=' + encodeURIComponent(token) : '/api/requests';
+  }
+
   // открываю окно с моими заявками
   async function openMyRequestsModal() {
     const modal = openModal(
@@ -588,7 +603,7 @@
         return;
       }
       const url = state.user
-        ? '/api/requests'
+        ? myRequestsUrl()
         : '/api/requests/guest?token=' + encodeURIComponent(token);
       const response = await fetch(url);
       const data = await response.json().catch(function () { return null; });
@@ -840,9 +855,11 @@
         '<h3 class="alt">Мои заявки</h3>' +
         '<div data-account-requests><p>Загрузка…</p></div>' +
         '<hr>' +
-        '<p><button type="button" class="btn btn-green" data-new-request>Оставить заявку</button></p>' +
+        '<p><button type="button" class="btn btn-green" data-new-request>Оставить заявку</button> ' +
+          '<a class="btn btn-outline-green" href="/personal/requests/">Все заявки</a></p>' +
       '</div>' +
       '<div class="modal-actions" style="justify-content:flex-start">' +
+        (user.role === 'admin' ? '<a class="btn btn-green" href="/admin/">Админ-панель</a>' : '') +
         '<button type="button" class="btn btn-outline-green" data-edit-profile>Редактировать данные</button>' +
         '<button type="button" class="btn btn-outline-green" data-logout>Выйти</button>' +
       '</div>';
@@ -873,7 +890,7 @@
 
     let requestsData = { requests: [] };
     try {
-      const response = await fetch('/api/requests');
+      const response = await fetch(myRequestsUrl());
       if (response.ok) requestsData = (await response.json()) || { requests: [] };
     } catch (e) {
       // Список заявок не критичен для страницы - оставляем пустой.
@@ -894,6 +911,43 @@
     if (edit) edit.addEventListener('click', function () { openProfileModal(account.user); });
     const logout = middle ? $('[data-logout]', middle) : null;
     if (logout) logout.addEventListener('click', doLogout);
+  }
+
+  // показываю страницу со всеми моими заявками
+  async function renderMyRequestsPage() {
+    setMiddle(
+      '<h2 id="pagetitle">Мои заявки</h2>' +
+      '<p class="modal-subtitle">Все заявки, отправленные из личного кабинета или с этого браузера.</p>' +
+      '<div class="account-panel">' +
+        '<div data-my-requests-page><p>Загрузка…</p></div>' +
+      '</div>' +
+      '<div class="modal-actions" style="justify-content:flex-start">' +
+        '<button type="button" class="btn btn-green" data-new-request>Оставить заявку</button>' +
+      '</div>'
+    );
+    const middle = getMiddleColumn();
+    const box = middle ? $('[data-my-requests-page]', middle) : null;
+    const newButton = middle ? $('[data-new-request]', middle) : null;
+    if (newButton) newButton.addEventListener('click', openRequestModal);
+
+    try {
+      const response = await fetch(myRequestsUrl());
+      const data = await response.json().catch(function () { return null; });
+      if (!response.ok) {
+        if (response.status === 401) {
+          renderPersonalAuth();
+          return;
+        }
+        throw new Error((data && data.error) || 'Ошибка запроса');
+      }
+      const requests = (data && data.requests) || [];
+      if (!box) return;
+      box.innerHTML = requests.length
+        ? requests.map(requestCardHtml).join('')
+        : '<p>Заявок пока нет. Нажмите «Оставить заявку», чтобы отправить первую.</p>';
+    } catch (error) {
+      if (box) box.innerHTML = '<p class="form-message error">' + escapeHtml(error.message) + '</p>';
+    }
   }
 
   // открываю окно редактирования профиля
@@ -1343,7 +1397,163 @@
       initPaymentPage();
     } else if (path.indexOf('/personal/subscription/') === 0) {
       renderSubscriptionsPage();
+    } else if (path.indexOf('/personal/requests/') === 0) {
+      renderMyRequestsPage();
     }
+  }
+
+  /* ------------------------------------------------------- admin panel */
+
+  // рисую карточку заявки для админ-панели
+  function adminRequestCardHtml(request) {
+    const owner = request.user_id
+      ? ((request.user_full_name || 'Пользователь') +
+          (request.user_login ? ' (' + request.user_login + ')' : ''))
+      : 'Гость';
+    const dateLine = request.desired_date
+      ? '<p><b>Желаемая дата:</b> ' + escapeHtml(request.desired_date) +
+        (request.time_from || request.time_to
+          ? ', ' + escapeHtml(request.time_from || '') + '–' + escapeHtml(request.time_to || '')
+          : '') + '</p>'
+      : '';
+    let buttons = '';
+    for (const status in ADMIN_ACTIONS) {
+      if (status === request.status) continue;
+      buttons += '<button type="button" class="btn btn-outline-green btn-sm" data-admin-status="' + status +
+        '" data-id="' + escapeHtml(request.id) + '">' + escapeHtml(ADMIN_ACTIONS[status]) + '</button> ';
+    }
+    return (
+      '<div class="request-card admin-request-card">' +
+        '<h3>Заявка ' + escapeHtml(request.number) + ' ' + statusBadge(request.status) + '</h3>' +
+        '<div class="meta">От кого: ' + escapeHtml(owner) + ' · ' + escapeHtml(formatDateTimeRu(request.created_at)) + '</div>' +
+        '<p><b>Адрес:</b> ' + escapeHtml(request.address) +
+          (request.premises ? ', помещение ' + escapeHtml(request.premises) : '') + '</p>' +
+        '<p><b>Лицевой счёт:</b> ' + escapeHtml(request.account_number) + '</p>' +
+        '<p>' + escapeHtml(request.description) + '</p>' +
+        '<div class="meta">Контакт: ' + escapeHtml(request.contact_person || '—') + ' · ' +
+          escapeHtml(request.phone || '—') + ' · ' + escapeHtml(request.email || '—') + '</div>' +
+        dateLine +
+        '<div class="admin-actions">' + buttons + '</div>' +
+      '</div>'
+    );
+  }
+
+  // показываю панель администратора
+  async function renderAdminPage() {
+    document.body.classList.add('personal-section');
+    if (!state.user) {
+      renderPersonalAuth();
+      return;
+    }
+    if (state.user.role !== 'admin') {
+      setMiddle(
+        '<h2 id="pagetitle">Панель администратора</h2>' +
+        '<p class="form-message error">Доступ только для администратора.</p>' +
+        '<p><a class="btn btn-green" href="/personal/">В личный кабинет</a></p>'
+      );
+      return;
+    }
+
+    setMiddle(
+      '<h2 id="pagetitle">Панель администратора</h2>' +
+      '<div class="admin-toolbar">' +
+        '<label for="admin-status-filter">Статус заявок:</label>' +
+        '<select id="admin-status-filter" class="input">' +
+          '<option value="">Все заявки</option>' +
+          '<option value="new">Новые</option>' +
+          '<option value="in_progress">В работе</option>' +
+          '<option value="done">Выполнены</option>' +
+          '<option value="cancelled">Отменены</option>' +
+        '</select>' +
+      '</div>' +
+      '<div data-admin-requests><p>Загрузка…</p></div>' +
+      '<h2>Обращения жильцов</h2>' +
+      '<div data-admin-feedback><p>Загрузка…</p></div>'
+    );
+
+    const middle = getMiddleColumn();
+    if (!middle) return;
+    const list = $('[data-admin-requests]', middle);
+    const filter = $('#admin-status-filter', middle);
+    const feedbackBox = $('[data-admin-feedback]', middle);
+
+    // загружаю список заявок с учётом фильтра
+    async function loadAdminRequests() {
+      if (!list) return;
+      list.innerHTML = '<p>Загрузка…</p>';
+      try {
+        const url = '/api/admin/requests' + (filter && filter.value ? '?status=' + encodeURIComponent(filter.value) : '');
+        const response = await fetch(url);
+        const data = await response.json().catch(function () { return null; });
+        if (!response.ok) {
+          if (response.status === 401) {
+            renderPersonalAuth();
+            return;
+          }
+          throw new Error((data && data.error) || 'Ошибка запроса');
+        }
+        const requests = (data && data.requests) || [];
+        list.innerHTML = requests.length
+          ? requests.map(adminRequestCardHtml).join('')
+          : '<p>Заявок нет.</p>';
+      } catch (error) {
+        list.innerHTML = '<p class="form-message error">' + escapeHtml(error.message) + '</p>';
+      }
+    }
+
+    // загружаю обращения из формы обратной связи
+    async function loadAdminFeedback() {
+      if (!feedbackBox) return;
+      try {
+        const response = await fetch('/api/admin/feedback');
+        const data = await response.json().catch(function () { return null; });
+        if (!response.ok) throw new Error((data && data.error) || 'Ошибка запроса');
+        const feedback = (data && data.feedback) || [];
+        feedbackBox.innerHTML = feedback.length
+          ? feedback.map(function (item) {
+              return '<div class="account-panel admin-feedback-card">' +
+                '<p class="meta">' + escapeHtml(formatDateTimeRu(item.created_at)) + ' · ' +
+                  escapeHtml(item.name) + ' · ' + escapeHtml(item.email) + '</p>' +
+                '<p>' + escapeHtml(item.message) + '</p>' +
+              '</div>';
+            }).join('')
+          : '<p>Обращений нет.</p>';
+      } catch (error) {
+        feedbackBox.innerHTML = '<p class="form-message error">' + escapeHtml(error.message) + '</p>';
+      }
+    }
+
+    // меняю статус заявки по кнопке
+    if (list) {
+      list.addEventListener('click', async function (event) {
+        const button = event.target.closest('[data-admin-status]');
+        if (!button) return;
+        const id = button.getAttribute('data-id');
+        const status = button.getAttribute('data-admin-status');
+        button.disabled = true;
+        try {
+          const response = await fetch('/api/admin/requests/' + encodeURIComponent(id), {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ status: status })
+          });
+          const data = await response.json().catch(function () { return null; });
+          if (!response.ok) throw new Error((data && data.error) || 'Ошибка запроса');
+          toast('Статус заявки изменён');
+          await loadAdminRequests();
+        } catch (error) {
+          toast(error.message, 'error');
+          button.disabled = false;
+        }
+      });
+    }
+
+    if (filter) {
+      filter.addEventListener('change', loadAdminRequests);
+    }
+
+    await loadAdminRequests();
+    await loadAdminFeedback();
   }
 
   /* ------------------------------------------------------------- search */
@@ -1650,6 +1860,10 @@
     }
     if (path.indexOf('/personal/') === 0) {
       initPersonalPage(path);
+      return;
+    }
+    if (path === '/admin/' || path === '/admin/index.html') {
+      await renderAdminPage();
       return;
     }
     if (path === '/news/' || path.indexOf('/documents/') === 0 || path === '/documents') {
