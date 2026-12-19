@@ -1,23 +1,29 @@
 require('dotenv').config();
+const fs = require('fs');
+const path = require('path');
 const express = require('express');
 const session = require('express-session');
 const bcrypt = require('bcrypt');
 const mysql = require('mysql2/promise');
 const nodemailer = require('nodemailer');
+const {
+  DOCUMENT_CATEGORIES,
+  DOCUMENT_CATEGORY_ORDER,
+  DOCUMENT_CATEGORY_BY_SEGMENT,
+  escapeHtml,
+  stripHtml,
+  truncateText,
+  sqlDateString,
+  formatDateRu,
+  documentUrl,
+  documentIndexKey,
+  houseTitle,
+  rebuildSiteIndex
+} = require('./lib/site-index');
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
-
-// Статические файлы
-app.use(express.static('public'));
-app.use('/images', express.static('images'));
-app.use('/pdfs', express.static('pdfs'));
-app.use('/documents/dokumenty', express.static('public/html/all-documents/documents'));
-app.use('/documents/tarify', express.static('public/html/all-documents/tariffs'));
-app.use('/documents/regionalnyy-operator', express.static('public/html/all-documents/regional-operator'));
-app.use('/documents/kapitalnyy-remont', express.static('public/html/all-documents/major-overhaul'));
-app.use('/documents', express.static('public/html/all-documents'));
-app.use(express.static('public/html'));
+const LAYOUT_PATH = path.join(__dirname, 'views', 'layout.html');
 
 // Подключение к базе данных
 const db = mysql.createPool({
@@ -135,6 +141,196 @@ async function requireAdmin(req, res, next) {
   next();
 }
 
+// общие помощники для динамических страниц и админки
+
+let layoutTemplate = null;
+
+// читаю общий HTML-шаблон страницы
+function getLayoutTemplate() {
+  if (!layoutTemplate) layoutTemplate = fs.readFileSync(LAYOUT_PATH, 'utf8');
+  return layoutTemplate;
+}
+
+// собираю полную HTML-страницу из общего шаблона
+function renderLayout(title, description, content) {
+  return getLayoutTemplate()
+    .replace('{{TITLE}}', escapeHtml(title))
+    .replace('{{DESCRIPTION}}', escapeHtml(description || ''))
+    .replace('{{CONTENT}}', content);
+}
+
+// отдаю страницу 404 в общем шаблоне
+function sendNotFoundPage(res, title) {
+  const heading = title || 'Страница не найдена';
+  const content = '<style type="text/css">#content #left, #content #right {display: none;} ' +
+    '#content #middle { margin: 0 0 0 10px; }</style>' +
+    '<div id="middle"><div class="column-in">' +
+    '<h2 id="pagetitle">' + escapeHtml(heading) + '</h2>' +
+    '<p>Запрошенная страница не найдена или снята с публикации.</p>' +
+    '<p><a class="btn btn-green" href="/">На главную</a></p>' +
+    '</div></div>';
+  return res.status(404).type('html').send(renderLayout(heading, heading, content));
+}
+
+// проверяю дату в формате YYYY-MM-DD
+function isValidSqlDate(value) {
+  const text = String(value || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(text)) return false;
+  const date = new Date(text + 'T00:00:00Z');
+  return !isNaN(date.getTime()) && date.toISOString().slice(0, 10) === text;
+}
+
+// превращаю значение в флаг 0/1
+function toFlag(value, fallback) {
+  if (value === undefined) return fallback ? 1 : 0;
+  return (value === true || value === 1 || value === '1' || value === 'true' || value === 'on') ? 1 : 0;
+}
+
+// проверяю, что ссылка ведёт на локальный или внешний адрес
+function isAllowedUrl(value) {
+  const text = String(value || '').trim();
+  if (!text) return true;
+  return text.startsWith('/') || /^https?:\/\//i.test(text);
+}
+
+const TRANSLIT_MAP = {
+  а: 'a', б: 'b', в: 'v', г: 'g', д: 'd', е: 'e', ё: 'e', ж: 'zh', з: 'z',
+  и: 'i', й: 'y', к: 'k', л: 'l', м: 'm', н: 'n', о: 'o', п: 'p', р: 'r',
+  с: 's', т: 't', у: 'u', ф: 'f', х: 'h', ц: 'c', ч: 'ch', ш: 'sh', щ: 'sch',
+  ъ: '', ы: 'y', ь: '', э: 'e', ю: 'yu', я: 'ya'
+};
+
+// транслитерирую строку для URL-идентификатора дома
+function transliterate(value) {
+  return String(value || '').toLowerCase().split('').map(function (char) {
+    return Object.prototype.hasOwnProperty.call(TRANSLIT_MAP, char) ? TRANSLIT_MAP[char] : char;
+  }).join('');
+}
+
+// делаю URL-идентификатор дома из адреса
+function makeHouseSlug(address) {
+  const slug = transliterate(address)
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 120);
+  return slug || 'house';
+}
+
+// пересобираю индекс сайта после изменения контента
+async function refreshContentIndex() {
+  try {
+    await rebuildSiteIndex(db);
+  } catch (error) {
+    console.log('Не удалось пересобрать индекс сайта:', error.message);
+  }
+}
+
+// собираю ссылки пагинации для списка
+function buildPaginationHtml(basePath, current, totalPages) {
+  if (totalPages <= 1) return '';
+  let html = '<div><div class="page-navigation"><span>Страницы:</span>';
+  if (current > 1) {
+    html += '<a href="' + basePath + '?PAGEN_1=' + (current - 1) + '">&larr;</a>';
+  }
+  for (let i = 1; i <= totalPages; i += 1) {
+    html += i === current
+      ? '<span class="selected">' + i + '</span>'
+      : '<a href="' + basePath + '?PAGEN_1=' + i + '">' + i + '</a>';
+  }
+  if (current < totalPages) {
+    html += '<a href="' + basePath + '?PAGEN_1=' + (current + 1) + '">&rarr;</a>';
+  }
+  return html + '</div></div>';
+}
+
+// форматирую адрес дома с переносом после города
+function formatHouseAddressHtml(address) {
+  const value = String(address || '');
+  const pos = value.indexOf(',');
+  if (pos === -1) return escapeHtml(value);
+  return escapeHtml(value.slice(0, pos + 1)) + '<br>\n\t\t ' + escapeHtml(value.slice(pos + 1).trim());
+}
+
+// собираю боковое меню отчётности с активной категорией
+function renderDocumentSidebar(activeCategory) {
+  let rows = '';
+  DOCUMENT_CATEGORY_ORDER.forEach(function (key, index) {
+    const info = DOCUMENT_CATEGORIES[key];
+    const active = key === activeCategory;
+    rows += '<tr' + (active ? ' class="active"' : '') + '>' +
+      '<td class="n">' + (index + 1) + '</td>' +
+      '<td><a href="' + info.indexKey + '"' + (active ? ' class="active"' : '') + '>' +
+      escapeHtml(info.label) + '</a></td></tr>\n';
+  });
+  return '<div id="left"><div class="column-in"><h2><em>Отчётность</em></h2>\n' +
+    '<table class="list">\n' + rows + '</table>\n' +
+    '<p style="text-align: left; font-size: 11pt">' +
+    '<a href="/documents/" class="btn btn-outline-green">Все документы</a></p>\n' +
+    '</div></div>\n' +
+    '<style type="text/css">#content #right {display: none;} ' +
+    '#content #middle { margin: 0 0 0 33%; }</style>\n';
+}
+
+// возвращаю данные пользователя без пароля для админки
+function adminUserInfo(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    login: row.login,
+    email: row.email,
+    full_name: row.full_name,
+    phone: row.phone,
+    address: row.address,
+    premises: row.premises,
+    account_number: row.account_number,
+    role: row.role,
+    is_active: !!row.is_active,
+    created_at: row.created_at
+  };
+}
+
+// получаю новость по id для админки
+async function getAdminNews(id) {
+  const result = await db.query(
+    "SELECT id, title, DATE_FORMAT(news_date, '%Y-%m-%d') AS news_date, excerpt, content, is_published, created_at, updated_at " +
+    'FROM news WHERE id = ? LIMIT 1', [id]
+  );
+  const row = result[0][0];
+  if (!row) return null;
+  row.is_published = !!row.is_published;
+  return row;
+}
+
+// получаю документ по id для админки
+async function getAdminDocument(id) {
+  const result = await db.query(
+    "SELECT id, category, title, DATE_FORMAT(doc_date, '%Y-%m-%d') AS doc_date, file_url, description, is_published, created_at, updated_at " +
+    'FROM documents WHERE id = ? LIMIT 1', [id]
+  );
+  const row = result[0][0];
+  if (!row) return null;
+  row.is_published = !!row.is_published;
+  row.url = documentUrl(row.category, row.id);
+  return row;
+}
+
+// получаю дом по id вместе с документами для админки
+async function getAdminHouse(id) {
+  const result = await db.query(
+    "SELECT id, slug, address, title, image_url, year_built, floors, total_area, cadastral_number, " +
+    'sort_order, is_published, created_at, updated_at FROM houses WHERE id = ? LIMIT 1', [id]
+  );
+  const row = result[0][0];
+  if (!row) return null;
+  row.is_published = !!row.is_published;
+  const docsResult = await db.query(
+    'SELECT id, title, file_url, sort_order FROM house_documents WHERE house_id = ? ORDER BY sort_order ASC, id ASC',
+    [id]
+  );
+  row.documents = docsResult[0];
+  return row;
+}
+
 app.use(express.json());
 app.use(express.urlencoded({ extended: false }));
 
@@ -143,6 +339,329 @@ app.use(session({
   resave: false,
   saveUninitialized: false
 }));
+
+// публичные динамические страницы
+
+const LIST_PER_PAGE = 20;
+
+// показываю список новостей
+async function renderNewsList(req, res) {
+  const perPage = LIST_PER_PAGE;
+  let requestedPage = parseInt(req.query.PAGEN_1 || '1', 10);
+  if (!Number.isFinite(requestedPage) || requestedPage < 1) requestedPage = 1;
+
+  const countResult = await db.query('SELECT COUNT(*) AS total FROM news WHERE is_published = 1');
+  const total = Number(countResult[0][0].total || 0);
+  const totalPages = Math.max(1, Math.ceil(total / perPage));
+  const current = Math.min(requestedPage, totalPages);
+  const offset = (current - 1) * perPage;
+
+  const result = await db.query(
+    "SELECT id, title, DATE_FORMAT(news_date, '%Y-%m-%d') AS news_date, excerpt, content " +
+    'FROM news WHERE is_published = 1 ' +
+    'ORDER BY (news_date IS NULL), news_date DESC, id DESC LIMIT ' + perPage + ' OFFSET ' + offset
+  );
+  const rows = result[0];
+  let itemsHtml = '';
+  rows.forEach(function (row) {
+    const date = formatDateRu(row.news_date);
+    const excerptText = row.excerpt ? String(row.excerpt) : truncateText(stripHtml(row.content), 250);
+    itemsHtml += '\n<div class="list-item" id="bx_3218110189_' + row.id + '">\t' +
+      (date ? '<span class="date-time">' + escapeHtml(date) + '</span>\t' : '') +
+      '<h3 class="list-item-title"><a href="/news/' + row.id + '.html">' + escapeHtml(row.title) + '</a></h3>' +
+      (excerptText
+        ? '\t<div class="list-item-text">' + escapeHtml(excerptText).replace(/\n/g, '<br>') + '</div>'
+        : '') +
+      '\n</div>';
+  });
+
+  const content =
+    '<style type="text/css">#content #left, #content #right {display: none;} ' +
+    '#content #middle { margin: 0 0 0 10px; }</style>' +
+    '<div id="middle"><div class="column-in">' +
+    '<h2 id="pagetitle">Новости</h2>' +
+    '<div class="list-items">' +
+    (itemsHtml || '<p>Новостей пока нет.</p>') +
+    '</div>' +
+    buildPaginationHtml('/news/', current, totalPages) +
+    '</div></div>';
+
+  return res.type('html').send(renderLayout(
+    'Новости',
+    'Самая свежая информация о деятельности управляющей компании',
+    content
+  ));
+}
+
+// показываю полную новость
+async function renderNewsDetail(req, res) {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id < 1) return sendNotFoundPage(res, 'Новость не найдена');
+
+  const result = await db.query(
+    "SELECT id, title, DATE_FORMAT(news_date, '%Y-%m-%d') AS news_date, excerpt, content " +
+    'FROM news WHERE id = ? AND is_published = 1 LIMIT 1', [id]
+  );
+  const row = result[0][0];
+  if (!row) return sendNotFoundPage(res, 'Новость не найдена');
+
+  const date = formatDateRu(row.news_date);
+  const content =
+    '<style type="text/css">#content #left, #content #right {display: none;} ' +
+    '#content #middle { margin: 0 0 0 10px; }</style>' +
+    '<div id="middle"><div class="column-in">' +
+    '<h2 id="pagetitle">' + escapeHtml(row.title) + '</h2>' +
+    '<div class="news-detail">' +
+    (date ? '\n<div class="news-date-time">' + escapeHtml(date) + '</div>' : '') +
+    (row.content || '') +
+    '</div>' +
+    '<p><a href="/news/">Все новости</a></p>' +
+    '</div></div>';
+
+  return res.type('html').send(renderLayout(
+    row.title,
+    truncateText(stripHtml(row.excerpt || row.content), 200),
+    content
+  ));
+}
+
+// показываю список документов с учётом категории
+async function renderDocumentsList(req, res, category) {
+  const perPage = LIST_PER_PAGE;
+  let requestedPage = parseInt(req.query.PAGEN_1 || '1', 10);
+  if (!Number.isFinite(requestedPage) || requestedPage < 1) requestedPage = 1;
+
+  const basePath = category ? DOCUMENT_CATEGORIES[category].indexKey : '/documents/';
+  const where = category ? 'WHERE is_published = 1 AND category = ?' : 'WHERE is_published = 1';
+  const params = category ? [category] : [];
+
+  const countResult = await db.query('SELECT COUNT(*) AS total FROM documents ' + where, params);
+  const total = Number(countResult[0][0].total || 0);
+  const totalPages = Math.max(1, Math.ceil(total / perPage));
+  const current = Math.min(requestedPage, totalPages);
+  const offset = (current - 1) * perPage;
+
+  const result = await db.query(
+    "SELECT id, category, title, DATE_FORMAT(doc_date, '%Y-%m-%d') AS doc_date, description " +
+    'FROM documents ' + where + ' ORDER BY doc_date DESC, id DESC LIMIT ' + perPage + ' OFFSET ' + offset,
+    params
+  );
+  const rows = result[0];
+  let itemsHtml = '';
+  rows.forEach(function (row) {
+    const date = formatDateRu(row.doc_date);
+    const docCategory = DOCUMENT_CATEGORIES[row.category] ? row.category : 'documents';
+    itemsHtml += '\n<div class="list-item" id="bx_3218110189_' + row.id + '">\t' +
+      (date ? '<span class="date-time">' + escapeHtml(date) + '</span>\t' : '') +
+      '<h3 class="list-item-title"><a href="' + documentUrl(docCategory, row.id) + '">' +
+      escapeHtml(row.title) + '</a></h3>' +
+      (row.description
+        ? '\t<div class="list-item-text">' + escapeHtml(row.description).replace(/\n/g, '<br>') + '</div>'
+        : '') +
+      '\n</div>';
+  });
+
+  const heading = category ? DOCUMENT_CATEGORIES[category].label : 'Документы';
+  const content = renderDocumentSidebar(category || null) +
+    '<div id="middle"><div class="column-in">' +
+    '<h2 id="pagetitle">' + escapeHtml(heading) + '</h2>' +
+    '<div class="list-items">' +
+    (itemsHtml || '<p>Документов пока нет.</p>') +
+    '</div>' +
+    buildPaginationHtml(basePath, current, totalPages) +
+    '<div class="search-form"><form action="/documents/search/" method="get">' +
+    '<label for="documents-search-q">Поиск по документам:</label> ' +
+    '<input type="text" id="documents-search-q" name="q" value="" size="15" maxlength="100" class="input" /> ' +
+    '<input name="s" type="submit" value="Поиск" class="btn btn-outline-green btn-sm" />' +
+    '</form></div>' +
+    '</div></div>';
+
+  return res.type('html').send(renderLayout(
+    heading + ' — Отчётность',
+    'Здесь собрана вся отчётная документация организации.',
+    content
+  ));
+}
+
+// показываю страницу документа
+async function renderDocumentDetail(req, res, category, rawId) {
+  const id = Number(rawId);
+  if (!Number.isInteger(id) || id < 1) return sendNotFoundPage(res, 'Документ не найден');
+
+  const result = await db.query(
+    "SELECT id, category, title, DATE_FORMAT(doc_date, '%Y-%m-%d') AS doc_date, file_url, description " +
+    'FROM documents WHERE id = ? AND is_published = 1 LIMIT 1', [id]
+  );
+  const row = result[0][0];
+  if (!row) return sendNotFoundPage(res, 'Документ не найден');
+  const docCategory = DOCUMENT_CATEGORIES[row.category] ? row.category : 'documents';
+  if (docCategory !== category) return sendNotFoundPage(res, 'Документ не найден');
+
+  const date = formatDateRu(row.doc_date);
+  const content = renderDocumentSidebar(docCategory) +
+    '<div id="middle"><div class="column-in">' +
+    '<h2 id="pagetitle">' + escapeHtml(row.title) + '</h2>' +
+    '<div class="news-detail">' +
+    (date ? '\n<div class="news-date-time">' + escapeHtml(date) + '</div>' : '') +
+    (row.description
+      ? '\n<p>' + escapeHtml(row.description).replace(/\n/g, '<br>') + '</p>'
+      : '') +
+    (row.file_url
+      ? '\n<p><b>Файлы для скачивания</b>:&nbsp;<a href="' + escapeHtml(row.file_url) +
+        '" target="_blank" rel="noopener">Загрузить</a></p>'
+      : '') +
+    '\n</div>' +
+    '<p><a href="/documents/">Все документы</a></p>' +
+    '</div></div>';
+
+  return res.type('html').send(renderLayout(
+    row.title,
+    truncateText(stripHtml(row.description || row.title), 200),
+    content
+  ));
+}
+
+// показываю список домов в управлении
+async function renderHousesList(req, res) {
+  const result = await db.query(
+    'SELECT id, slug, address, title, image_url FROM houses WHERE is_published = 1 ' +
+    'ORDER BY sort_order ASC, id ASC'
+  );
+  const rows = result[0];
+  let tableHtml = '';
+  if (rows.length) {
+    let cells = '';
+    rows.forEach(function (row, index) {
+      if (index % 2 === 0) {
+        if (index > 0) cells += '</tr>\n';
+        cells += '<tr>\n';
+      }
+      const address = row.address || '';
+      cells += '\t<td width="50%">\n' +
+        ' <a class="house-link" href="/houses/' + escapeHtml(row.slug) + '/">' +
+        formatHouseAddressHtml(address) + '<br>\n' +
+        (row.image_url
+          ? ' <img class="house-thumb" width="160" alt="' + escapeHtml(address) +
+            '" src="' + escapeHtml(row.image_url) + '" height="160" title="' + escapeHtml(address) + '">'
+          : '') +
+        '</a>\n\t</td>\n';
+      if (index === rows.length - 1) {
+        if (rows.length % 2 === 1) {
+          cells += '\t<td width="50%">\n\t</td>\n';
+        }
+        cells += '</tr>\n';
+      }
+    });
+    tableHtml = '<table class="houses" style="width: 90%; border: 0px;">\n<tbody>\n' + cells + '</tbody>\n</table>';
+  } else {
+    tableHtml = '<p>Домов пока нет.</p>';
+  }
+
+  const content =
+    '<style type="text/css">#content #left, #content #right {display: none;} ' +
+    '#content #middle { margin: 0 0 0 10px; }</style>' +
+    '<div id="middle"><div class="column-in">' +
+    '<h2><em>Дома</em> в управлении</h2>\n' +
+    tableHtml +
+    '</div></div>';
+
+  return res.type('html').send(renderLayout(
+    'Дома в управлении — УК «Победа»',
+    'Многоквартирные дома в управлении ООО «УК «ПОБЕДА»',
+    content
+  ));
+}
+
+// показываю страницу дома со списком документов
+async function renderHouseDetail(req, res) {
+  const slug = String(req.params.slug || '').trim();
+  const result = await db.query(
+    'SELECT id, slug, address, title, image_url, year_built, floors, total_area, cadastral_number ' +
+    'FROM houses WHERE slug = ? AND is_published = 1 LIMIT 1', [slug]
+  );
+  const house = result[0][0];
+  if (!house) return sendNotFoundPage(res, 'Дом не найден');
+
+  const docsResult = await db.query(
+    'SELECT title, file_url FROM house_documents WHERE house_id = ? ORDER BY sort_order ASC, id ASC',
+    [house.id]
+  );
+  const docs = docsResult[0];
+  const pageTitle = houseTitle(house);
+  const address = house.address || '';
+
+  const fieldRows = [
+    ['Год постройки', house.year_built || ''],
+    ['Количество этажей', house.floors || ''],
+    ['Общая площадь дома, м²', house.total_area || ''],
+    ['Кадастровый номер', house.cadastral_number || '']
+  ].map(function (pair) {
+    return '\t\t<tr>\n' +
+      '\t\t\t<td style="padding: 10px 5px 10px 5px;"><span style="font-size: 11pt;">' + escapeHtml(pair[0]) + ' </span></td>\n' +
+      '\t\t\t<td><span style="font-size: 11pt;">' + escapeHtml(pair[1]) + '</span></td>\n' +
+      '\t\t</tr>\n';
+  }).join('');
+
+  let docsHtml = '<p>Документы не добавлены.</p>';
+  if (docs.length) {
+    docsHtml = '<ul>\n' + docs.map(function (doc) {
+      const link = doc.file_url
+        ? '<a title="Скачать" target="_blank" rel="noopener" href="' + escapeHtml(doc.file_url) + '">' +
+          escapeHtml(doc.title) + '</a>'
+        : escapeHtml(doc.title);
+      return '\t<li style="padding-bottom: 20px;"><span style="font-size: 11pt;">' + link + '</span></li>\n';
+    }).join('') + '</ul>';
+  }
+
+  const content =
+    '<style type="text/css">#content #left, #content #right {display: none;} ' +
+    '#content #middle { margin: 0 0 0 10px; }</style>' +
+    '<div id="middle"><div class="column-in">' +
+    '<h2 id="pagetitle">' + escapeHtml(pageTitle) + '</h2>' +
+    '<table align="center" class="mkddet" style="width: 100%;">\n<tbody>\n<tr>\n' +
+    '\t<td valign="top" width="33%" style="padding: 10px 10px 10px 0px;">\n' +
+    (house.image_url
+      ? ' <img class="house-photo" width="100%" alt="' + escapeHtml(address) +
+        '" src="' + escapeHtml(house.image_url) + '" title="' + escapeHtml(address) + '" align="middle">\n'
+      : ' <p>Фото не загружено.</p>\n') +
+    '\t</td>\n' +
+    '\t<td valign="top" width="33%" style="padding: 10px;">\n' +
+    '\t\t<h3><b>О доме</b></h3>\n <br>\n' +
+    '\t\t<table border="1" style="width: 100%;">\n\t\t<tbody>\n' + fieldRows +
+    '\t\t</tbody>\n\t\t</table>\n <br>\n\t</td>\n' +
+    '\t<td valign="top" width="33%" style="padding: 10px 0px 10px 10px;">\n' +
+    '\t\t<h3><b>Документы</b></h3>\n' + docsHtml + '\t</td>\n' +
+    '</tr>\n<tr>\n' +
+    '\t<td>\n\t\t<p style="text-align: center; font-size: 11pt">' +
+    ' <a href="/personal/" class="btn btn-red">Войти в личный кабинет</a></p>\n\t</td>\n' +
+    '\t<td>\n\t\t<p style="text-align: center; font-size: 11pt">' +
+    ' <a href="/personal/" title="Список должников доступен в личном кабинете" class="btn btn-dark">Смотреть список должников</a></p>\n\t</td>\n' +
+    '\t<td>\n\t\t<p style="text-align: center; font-size: 11pt">' +
+    ' <a href="/houses/" class="btn btn-green">Вернуться к списку домов</a></p>\n\t</td>\n' +
+    '</tr>\n</tbody>\n</table>' +
+    '</div></div>';
+
+  return res.type('html').send(renderLayout(pageTitle, pageTitle, content));
+}
+
+app.get(['/news', '/news/', '/news/index.html'], renderNewsList);
+app.get('/news/:id.html', renderNewsDetail);
+app.get(['/documents', '/documents/', '/documents/index.html'], function (req, res) {
+  return renderDocumentsList(req, res, null);
+});
+app.get(['/documents/:category/', '/documents/:category/index.html'], function (req, res, next) {
+  const category = DOCUMENT_CATEGORY_BY_SEGMENT[req.params.category];
+  if (!category) return next();
+  return renderDocumentsList(req, res, category);
+});
+app.get('/documents/:category/:id.html', function (req, res, next) {
+  const category = DOCUMENT_CATEGORY_BY_SEGMENT[req.params.category];
+  if (!category) return next();
+  if (req.params.id === 'index') return renderDocumentsList(req, res, category);
+  return renderDocumentDetail(req, res, category, req.params.id);
+});
+app.get(['/houses', '/houses/', '/houses/index.html'], renderHousesList);
+app.get(['/houses/:slug/', '/houses/:slug/index.html', '/houses/:slug'], renderHouseDetail);
 
 // регистрирую нового пользователя
 app.post('/api/auth/register', async (req, res) => {
@@ -696,6 +1215,546 @@ app.get('/api/admin/feedback', requireAdmin, async (req, res) => {
   return res.json({ ok: true, feedback: result[0] });
 });
 
+// ------------------------------------------------------ админка: новости ----
+
+// проверяю данные новости из формы
+function parseNewsPayload(body, existing) {
+  const base = existing || {};
+  const title = body.title !== undefined ? String(body.title || '').trim() : String(base.title || '');
+  const dateRaw = body.news_date !== undefined
+    ? String(body.news_date || '').trim()
+    : String(base.news_date || '');
+  const excerpt = body.excerpt !== undefined ? String(body.excerpt || '') : String(base.excerpt || '');
+  const content = body.content !== undefined ? String(body.content || '') : String(base.content || '');
+  const isPublished = body.is_published !== undefined
+    ? toFlag(body.is_published, 1)
+    : (base.is_published !== undefined ? (base.is_published ? 1 : 0) : 1);
+
+  if (!title) return { error: 'Укажите заголовок новости' };
+  if (title.length > 500) return { error: 'Заголовок новости слишком длинный' };
+  if (dateRaw && !isValidSqlDate(dateRaw)) return { error: 'Некорректная дата новости' };
+  if (!content.trim()) return { error: 'Введите текст новости' };
+
+  return {
+    data: {
+      title: title,
+      news_date: dateRaw || null,
+      excerpt: excerpt,
+      content: content,
+      is_published: isPublished
+    }
+  };
+}
+
+// получаю все новости для админки
+app.get('/api/admin/news', requireAdmin, async (req, res) => {
+  const result = await db.query(
+    "SELECT id, title, DATE_FORMAT(news_date, '%Y-%m-%d') AS news_date, excerpt, content, " +
+    'is_published, created_at, updated_at FROM news ' +
+    'ORDER BY (news_date IS NULL), news_date DESC, id DESC'
+  );
+  const items = result[0].map(function (row) {
+    row.is_published = !!row.is_published;
+    return row;
+  });
+  return res.json({ ok: true, news: items });
+});
+
+// создаю новость
+app.post('/api/admin/news', requireAdmin, async (req, res) => {
+  const parsed = parseNewsPayload(req.body, null);
+  if (parsed.error) return res.status(400).json({ ok: false, error: parsed.error });
+  const data = parsed.data;
+  const result = await db.query(
+    'INSERT INTO news (title, news_date, excerpt, content, is_published) VALUES (?, ?, ?, ?, ?)',
+    [data.title, data.news_date, data.excerpt, data.content, data.is_published]
+  );
+  await refreshContentIndex();
+  const item = await getAdminNews(result[0].insertId);
+  return res.status(201).json({ ok: true, item: item });
+});
+
+// изменяю новость
+app.patch('/api/admin/news/:id', requireAdmin, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id < 1) {
+    return res.status(400).json({ ok: false, error: 'Некорректный id' });
+  }
+  const existing = await getAdminNews(id);
+  if (!existing) return res.status(404).json({ ok: false, error: 'Новость не найдена' });
+
+  const parsed = parseNewsPayload(req.body, existing);
+  if (parsed.error) return res.status(400).json({ ok: false, error: parsed.error });
+  const data = parsed.data;
+  await db.query(
+    'UPDATE news SET title = ?, news_date = ?, excerpt = ?, content = ?, is_published = ? WHERE id = ?',
+    [data.title, data.news_date, data.excerpt, data.content, data.is_published, id]
+  );
+  await refreshContentIndex();
+  const item = await getAdminNews(id);
+  return res.json({ ok: true, item: item });
+});
+
+// удаляю новость
+app.delete('/api/admin/news/:id', requireAdmin, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id < 1) {
+    return res.status(400).json({ ok: false, error: 'Некорректный id' });
+  }
+  const result = await db.query('DELETE FROM news WHERE id = ?', [id]);
+  if (!result[0].affectedRows) {
+    return res.status(404).json({ ok: false, error: 'Новость не найдена' });
+  }
+  await refreshContentIndex();
+  return res.json({ ok: true });
+});
+
+// ---------------------------------------------------- админка: отчётность ----
+
+// проверяю данные документа из формы
+function parseDocumentPayload(body, existing) {
+  const base = existing || {};
+  const category = body.category !== undefined ? String(body.category || '').trim() : String(base.category || '');
+  const title = body.title !== undefined ? String(body.title || '').trim() : String(base.title || '');
+  const dateRaw = body.doc_date !== undefined
+    ? String(body.doc_date || '').trim()
+    : String(base.doc_date || '');
+  const fileUrl = body.file_url !== undefined ? String(body.file_url || '').trim() : String(base.file_url || '');
+  const description = body.description !== undefined ? String(body.description || '') : String(base.description || '');
+  const isPublished = body.is_published !== undefined
+    ? toFlag(body.is_published, 1)
+    : (base.is_published !== undefined ? (base.is_published ? 1 : 0) : 1);
+
+  if (!Object.prototype.hasOwnProperty.call(DOCUMENT_CATEGORIES, category)) {
+    return { error: 'Выберите категорию отчётности' };
+  }
+  if (!title) return { error: 'Укажите название документа' };
+  if (title.length > 500) return { error: 'Название документа слишком длинное' };
+  if (!isValidSqlDate(dateRaw)) return { error: 'Укажите корректную дату документа' };
+  if (fileUrl.length > 1000) return { error: 'Ссылка на файл слишком длинная' };
+  if (!isAllowedUrl(fileUrl)) {
+    return { error: 'Ссылка на файл должна начинаться с / или http(s)://' };
+  }
+
+  return {
+    data: {
+      category: category,
+      title: title,
+      doc_date: dateRaw,
+      file_url: fileUrl,
+      description: description,
+      is_published: isPublished
+    }
+  };
+}
+
+// получаю все документы для админки
+app.get('/api/admin/documents', requireAdmin, async (req, res) => {
+  const result = await db.query(
+    "SELECT id, category, title, DATE_FORMAT(doc_date, '%Y-%m-%d') AS doc_date, file_url, " +
+    'description, is_published, created_at, updated_at FROM documents ORDER BY doc_date DESC, id DESC'
+  );
+  const items = result[0].map(function (row) {
+    row.is_published = !!row.is_published;
+    row.url = documentUrl(row.category, row.id);
+    return row;
+  });
+  return res.json({ ok: true, documents: items });
+});
+
+// создаю документ
+app.post('/api/admin/documents', requireAdmin, async (req, res) => {
+  const parsed = parseDocumentPayload(req.body, null);
+  if (parsed.error) return res.status(400).json({ ok: false, error: parsed.error });
+  const data = parsed.data;
+  const result = await db.query(
+    'INSERT INTO documents (category, title, doc_date, file_url, description, is_published) VALUES (?, ?, ?, ?, ?, ?)',
+    [data.category, data.title, data.doc_date, data.file_url, data.description, data.is_published]
+  );
+  await refreshContentIndex();
+  const item = await getAdminDocument(result[0].insertId);
+  return res.status(201).json({ ok: true, item: item });
+});
+
+// изменяю документ
+app.patch('/api/admin/documents/:id', requireAdmin, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id < 1) {
+    return res.status(400).json({ ok: false, error: 'Некорректный id' });
+  }
+  const existing = await getAdminDocument(id);
+  if (!existing) return res.status(404).json({ ok: false, error: 'Документ не найден' });
+
+  const parsed = parseDocumentPayload(req.body, existing);
+  if (parsed.error) return res.status(400).json({ ok: false, error: parsed.error });
+  const data = parsed.data;
+  await db.query(
+    'UPDATE documents SET category = ?, title = ?, doc_date = ?, file_url = ?, description = ?, is_published = ? WHERE id = ?',
+    [data.category, data.title, data.doc_date, data.file_url, data.description, data.is_published, id]
+  );
+  await refreshContentIndex();
+  const item = await getAdminDocument(id);
+  return res.json({ ok: true, item: item });
+});
+
+// удаляю документ
+app.delete('/api/admin/documents/:id', requireAdmin, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id < 1) {
+    return res.status(400).json({ ok: false, error: 'Некорректный id' });
+  }
+  const result = await db.query('DELETE FROM documents WHERE id = ?', [id]);
+  if (!result[0].affectedRows) {
+    return res.status(404).json({ ok: false, error: 'Документ не найден' });
+  }
+  await refreshContentIndex();
+  return res.json({ ok: true });
+});
+
+// --------------------------------------------------------- админка: дома ----
+
+// проверяю список документов дома
+function parseHouseDocuments(rawDocs) {
+  if (!Array.isArray(rawDocs)) return { error: 'Некорректный список документов дома' };
+  if (rawDocs.length > 100) return { error: 'Слишком много документов у дома' };
+  const docs = [];
+  for (let i = 0; i < rawDocs.length; i += 1) {
+    const item = rawDocs[i] || {};
+    const title = String(item.title || '').trim();
+    const fileUrl = String(item.file_url || '').trim();
+    if (!title && !fileUrl) continue;
+    if (!title) return { error: 'Укажите название документа дома №' + (i + 1) };
+    if (title.length > 500) return { error: 'Название документа дома слишком длинное' };
+    if (fileUrl.length > 1000) return { error: 'Ссылка на документ дома слишком длинная' };
+    if (!isAllowedUrl(fileUrl)) {
+      return { error: 'Ссылка на документ дома должна начинаться с / или http(s)://' };
+    }
+    docs.push({ title: title, file_url: fileUrl, sort_order: docs.length + 1 });
+  }
+  return { data: docs };
+}
+
+// проверяю данные дома из формы
+function parseHousePayload(body, existing) {
+  const base = existing || {};
+  let slug = body.slug !== undefined ? String(body.slug || '').trim() : String(base.slug || '');
+  const address = body.address !== undefined ? String(body.address || '').trim() : String(base.address || '');
+  const title = body.title !== undefined ? String(body.title || '').trim() : String(base.title || '');
+  const imageUrl = body.image_url !== undefined ? String(body.image_url || '').trim() : String(base.image_url || '');
+  const yearBuilt = body.year_built !== undefined ? String(body.year_built || '').trim() : String(base.year_built || '');
+  const floors = body.floors !== undefined ? String(body.floors || '').trim() : String(base.floors || '');
+  const totalArea = body.total_area !== undefined ? String(body.total_area || '').trim() : String(base.total_area || '');
+  const cadastralNumber = body.cadastral_number !== undefined
+    ? String(body.cadastral_number || '').trim()
+    : String(base.cadastral_number || '');
+  let sortOrder = base.sort_order !== undefined ? Number(base.sort_order || 0) : 0;
+  if (body.sort_order !== undefined) {
+    const parsedSort = parseInt(body.sort_order, 10);
+    sortOrder = Number.isFinite(parsedSort) ? parsedSort : 0;
+  }
+  const isPublished = body.is_published !== undefined
+    ? toFlag(body.is_published, 1)
+    : (base.is_published !== undefined ? (base.is_published ? 1 : 0) : 1);
+
+  if (!address) return { error: 'Укажите адрес дома' };
+  if (address.length > 255) return { error: 'Адрес дома слишком длинный' };
+  if (!slug) slug = makeHouseSlug(address);
+  if (!/^[A-Za-z0-9_-]{1,120}$/.test(slug)) {
+    return { error: 'URL-идентификатор дома: латиница, цифры, дефис и подчёркивание, до 120 символов' };
+  }
+  if (title.length > 255) return { error: 'Заголовок страницы дома слишком длинный' };
+  if (imageUrl.length > 500) return { error: 'Ссылка на фото слишком длинная' };
+  if (!isAllowedUrl(imageUrl)) {
+    return { error: 'Ссылка на фото должна начинаться с / или http(s)://' };
+  }
+  if (yearBuilt.length > 20 || floors.length > 20) return { error: 'Слишком длинные характеристики дома' };
+  if (totalArea.length > 40 || cadastralNumber.length > 80) {
+    return { error: 'Слишком длинные характеристики дома' };
+  }
+
+  let documents = null;
+  if (body.documents !== undefined) {
+    const parsedDocs = parseHouseDocuments(body.documents);
+    if (parsedDocs.error) return parsedDocs;
+    documents = parsedDocs.data;
+  }
+
+  return {
+    data: {
+      slug: slug,
+      address: address,
+      title: title,
+      image_url: imageUrl,
+      year_built: yearBuilt,
+      floors: floors,
+      total_area: totalArea,
+      cadastral_number: cadastralNumber,
+      sort_order: sortOrder,
+      is_published: isPublished
+    },
+    documents: documents
+  };
+}
+
+// получаю все дома с документами для админки
+app.get('/api/admin/houses', requireAdmin, async (req, res) => {
+  const result = await db.query(
+    'SELECT id, slug, address, title, image_url, year_built, floors, total_area, cadastral_number, ' +
+    'sort_order, is_published, created_at, updated_at FROM houses ORDER BY sort_order ASC, id ASC'
+  );
+  const docsResult = await db.query(
+    'SELECT id, house_id, title, file_url, sort_order FROM house_documents ORDER BY house_id ASC, sort_order ASC, id ASC'
+  );
+  const docsByHouse = {};
+  docsResult[0].forEach(function (doc) {
+    if (!docsByHouse[doc.house_id]) docsByHouse[doc.house_id] = [];
+    docsByHouse[doc.house_id].push(doc);
+  });
+  const items = result[0].map(function (row) {
+    row.is_published = !!row.is_published;
+    row.documents = docsByHouse[row.id] || [];
+    return row;
+  });
+  return res.json({ ok: true, houses: items });
+});
+
+// создаю дом с документами
+app.post('/api/admin/houses', requireAdmin, async (req, res) => {
+  const parsed = parseHousePayload(req.body, null);
+  if (parsed.error) return res.status(400).json({ ok: false, error: parsed.error });
+  const data = parsed.data;
+  const documents = parsed.documents || [];
+
+  const duplicate = await db.query('SELECT id FROM houses WHERE slug = ? LIMIT 1', [data.slug]);
+  if (duplicate[0].length) {
+    return res.status(409).json({ ok: false, error: 'Дом с таким URL-идентификатором уже существует' });
+  }
+
+  const connection = await db.getConnection();
+  let houseId = 0;
+  try {
+    await connection.beginTransaction();
+    const result = await connection.query(
+      `INSERT INTO houses
+        (slug, address, title, image_url, year_built, floors, total_area, cadastral_number, sort_order, is_published)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        data.slug, data.address, data.title, data.image_url, data.year_built,
+        data.floors, data.total_area, data.cadastral_number, data.sort_order, data.is_published
+      ]
+    );
+    houseId = result[0].insertId;
+    for (const doc of documents) {
+      await connection.query(
+        'INSERT INTO house_documents (house_id, title, file_url, sort_order) VALUES (?, ?, ?, ?)',
+        [houseId, doc.title, doc.file_url, doc.sort_order]
+      );
+    }
+    await connection.commit();
+  } catch (error) {
+    await connection.rollback().catch(function () {});
+    throw error;
+  } finally {
+    connection.release();
+  }
+
+  await refreshContentIndex();
+  const item = await getAdminHouse(houseId);
+  return res.status(201).json({ ok: true, item: item });
+});
+
+// изменяю дом и его документы
+app.patch('/api/admin/houses/:id', requireAdmin, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id < 1) {
+    return res.status(400).json({ ok: false, error: 'Некорректный id' });
+  }
+  const existing = await getAdminHouse(id);
+  if (!existing) return res.status(404).json({ ok: false, error: 'Дом не найден' });
+
+  const parsed = parseHousePayload(req.body, existing);
+  if (parsed.error) return res.status(400).json({ ok: false, error: parsed.error });
+  const data = parsed.data;
+  const duplicate = await db.query('SELECT id FROM houses WHERE slug = ? AND id <> ? LIMIT 1', [data.slug, id]);
+  if (duplicate[0].length) {
+    return res.status(409).json({ ok: false, error: 'Дом с таким URL-идентификатором уже существует' });
+  }
+
+  const connection = await db.getConnection();
+  try {
+    await connection.beginTransaction();
+    await connection.query(
+      `UPDATE houses SET slug = ?, address = ?, title = ?, image_url = ?, year_built = ?, floors = ?,
+        total_area = ?, cadastral_number = ?, sort_order = ?, is_published = ? WHERE id = ?`,
+      [
+        data.slug, data.address, data.title, data.image_url, data.year_built,
+        data.floors, data.total_area, data.cadastral_number, data.sort_order, data.is_published, id
+      ]
+    );
+    if (parsed.documents !== null) {
+      await connection.query('DELETE FROM house_documents WHERE house_id = ?', [id]);
+      for (const doc of parsed.documents) {
+        await connection.query(
+          'INSERT INTO house_documents (house_id, title, file_url, sort_order) VALUES (?, ?, ?, ?)',
+          [id, doc.title, doc.file_url, doc.sort_order]
+        );
+      }
+    }
+    await connection.commit();
+  } catch (error) {
+    await connection.rollback().catch(function () {});
+    throw error;
+  } finally {
+    connection.release();
+  }
+
+  await refreshContentIndex();
+  const item = await getAdminHouse(id);
+  return res.json({ ok: true, item: item });
+});
+
+// удаляю дом вместе с документами
+app.delete('/api/admin/houses/:id', requireAdmin, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id < 1) {
+    return res.status(400).json({ ok: false, error: 'Некорректный id' });
+  }
+  const result = await db.query('DELETE FROM houses WHERE id = ?', [id]);
+  if (!result[0].affectedRows) {
+    return res.status(404).json({ ok: false, error: 'Дом не найден' });
+  }
+  await refreshContentIndex();
+  return res.json({ ok: true });
+});
+
+// ---------------------------------------------------- админка: пользователи ----
+
+// получаю список зарегистрированных пользователей
+app.get('/api/admin/users', requireAdmin, async (req, res) => {
+  const result = await db.query(
+    "SELECT id, login, email, full_name, phone, address, premises, account_number, role, is_active, " +
+    "DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') AS created_at FROM users ORDER BY id ASC"
+  );
+  return res.json({ ok: true, users: result[0].map(adminUserInfo) });
+});
+
+// изменяю пользователя, роль, активность или пароль
+app.patch('/api/admin/users/:id', requireAdmin, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id < 1) {
+    return res.status(400).json({ ok: false, error: 'Некорректный id' });
+  }
+  const target = await getUser(id);
+  if (!target) return res.status(404).json({ ok: false, error: 'Пользователь не найден' });
+
+  const login = req.body.login !== undefined ? String(req.body.login || '').trim() : target.login;
+  const email = req.body.email !== undefined ? String(req.body.email || '').trim().toLowerCase() : target.email;
+  const fullName = req.body.full_name !== undefined ? String(req.body.full_name || '').trim() : target.full_name;
+  const phone = req.body.phone !== undefined ? String(req.body.phone || '').trim() : target.phone;
+  const address = req.body.address !== undefined ? String(req.body.address || '').trim() : target.address;
+  const premises = req.body.premises !== undefined ? String(req.body.premises || '').trim() : target.premises;
+  const accountNumber = req.body.account_number !== undefined
+    ? String(req.body.account_number || '').trim()
+    : target.account_number;
+  const role = req.body.role !== undefined ? String(req.body.role || '').trim() : target.role;
+  const isActive = req.body.is_active !== undefined ? toFlag(req.body.is_active, target.is_active) : target.is_active;
+  const password = req.body.password !== undefined ? String(req.body.password || '') : '';
+
+  if (!/^[a-zA-Z0-9_.-]{3,64}$/.test(login)) {
+    return res.status(400).json({ ok: false, error: 'Логин: 3–64 символа, латиница, цифры, . _ -' });
+  }
+  if (!isEmail(email)) return res.status(400).json({ ok: false, error: 'Укажите корректный e-mail' });
+  if (phone && !isPhone(phone)) return res.status(400).json({ ok: false, error: 'Некорректный телефон' });
+  if (role !== 'user' && role !== 'admin') {
+    return res.status(400).json({ ok: false, error: 'Некорректная роль пользователя' });
+  }
+  if (password && (password.length < 6 || password.length > 72)) {
+    return res.status(400).json({ ok: false, error: 'Пароль должен содержать от 6 до 72 символов' });
+  }
+  if (target.id === req.user.id && role !== 'admin') {
+    return res.status(400).json({ ok: false, error: 'Нельзя снять роль администратора с собственной учётной записи' });
+  }
+  if (target.id === req.user.id && !isActive) {
+    return res.status(400).json({ ok: false, error: 'Нельзя заблокировать собственную учётную запись' });
+  }
+
+  const wasActiveAdmin = target.role === 'admin' && target.is_active;
+  const staysActiveAdmin = role === 'admin' && isActive;
+  if (wasActiveAdmin && !staysActiveAdmin) {
+    const others = await db.query(
+      "SELECT COUNT(*) AS total FROM users WHERE role = 'admin' AND is_active = 1 AND id <> ?",
+      [target.id]
+    );
+    if (!Number(others[0][0].total || 0)) {
+      return res.status(400).json({ ok: false, error: 'Необходимо сохранить хотя бы одного активного администратора' });
+    }
+  }
+
+  const duplicate = await db.query(
+    'SELECT id FROM users WHERE (login = ? OR email = ?) AND id <> ? LIMIT 1',
+    [login, email, target.id]
+  );
+  if (duplicate[0].length) {
+    return res.status(409).json({ ok: false, error: 'Пользователь с таким логином или e-mail уже существует' });
+  }
+
+  let sql = 'UPDATE users SET login = ?, email = ?, full_name = ?, phone = ?, address = ?, premises = ?, ' +
+    'account_number = ?, role = ?, is_active = ?';
+  const params = [login, email, fullName, phone, address, premises, accountNumber, role, isActive];
+  if (password) {
+    const hash = await bcrypt.hash(password, 10);
+    sql += ', password_hash = ?';
+    params.push(hash);
+  }
+  sql += ' WHERE id = ?';
+  params.push(target.id);
+  await db.query(sql, params);
+
+  const updated = await getUser(target.id);
+  return res.json({ ok: true, user: adminUserInfo(updated) });
+});
+
+// удаляю пользователя и обезличиваю его заявки и обращения
+app.delete('/api/admin/users/:id', requireAdmin, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id < 1) {
+    return res.status(400).json({ ok: false, error: 'Некорректный id' });
+  }
+  const target = await getUser(id);
+  if (!target) return res.status(404).json({ ok: false, error: 'Пользователь не найден' });
+  if (target.id === req.user.id) {
+    return res.status(400).json({ ok: false, error: 'Нельзя удалить собственную учётную запись' });
+  }
+  if (target.role === 'admin' && target.is_active) {
+    const others = await db.query(
+      "SELECT COUNT(*) AS total FROM users WHERE role = 'admin' AND is_active = 1 AND id <> ?",
+      [target.id]
+    );
+    if (!Number(others[0][0].total || 0)) {
+      return res.status(400).json({ ok: false, error: 'Нельзя удалить последнего активного администратора' });
+    }
+  }
+
+  const connection = await db.getConnection();
+  try {
+    await connection.beginTransaction();
+    await connection.query('UPDATE requests SET user_id = NULL, guest_token = NULL WHERE user_id = ?', [id]);
+    await connection.query('UPDATE feedback SET user_id = NULL WHERE user_id = ?', [id]);
+    for (const table of ['receipts', 'payments', 'meters', 'subscriptions']) {
+      await connection.query('DELETE FROM ' + table + ' WHERE user_id = ?', [id]);
+    }
+    await connection.query('DELETE FROM users WHERE id = ?', [id]);
+    await connection.commit();
+  } catch (error) {
+    await connection.rollback().catch(function () {});
+    throw error;
+  } finally {
+    connection.release();
+  }
+
+  return res.json({ ok: true });
+});
+
 // отправляю обратную связь
 app.post('/api/feedback', async (req, res) => {
   const name = String(req.body.name || '').trim();
@@ -738,6 +1797,17 @@ app.get(['/documents/search', '/documents/search/'], (req, res) => {
   res.redirect('/search/' + (q ? '?q=' + encodeURIComponent(q) : ''));
 });
 
+// Статические файлы
+app.use(express.static('public'));
+app.use('/images', express.static('images'));
+app.use('/pdfs', express.static('pdfs'));
+app.use('/documents/dokumenty', express.static('public/html/all-documents/documents'));
+app.use('/documents/tarify', express.static('public/html/all-documents/tariffs'));
+app.use('/documents/regionalnyy-operator', express.static('public/html/all-documents/regional-operator'));
+app.use('/documents/kapitalnyy-remont', express.static('public/html/all-documents/major-overhaul'));
+app.use('/documents', express.static('public/html/all-documents'));
+app.use(express.static('public/html'));
+
 app.use((req, res) => {
   if (req.path.indexOf('/api/') === 0) {
     return res.status(404).json({ ok: false, error: 'Метод не найден' });
@@ -755,4 +1825,5 @@ app.use((err, req, res, next) => {
 
 app.listen(PORT, () => {
   console.log('Сервер запущен: http://localhost:' + PORT);
+  refreshContentIndex();
 });

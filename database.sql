@@ -1,11 +1,9 @@
--- ============================================================================
---  УК «ПОБЕДА» — схема базы данных и демо-данные
---  Импорт: mysql -h <host> -P <port> -u <user> -p <database> < database.sql
---  Внимание: скрипт удаляет и заново создаёт таблицы проекта.
--- ============================================================================
-
 SET NAMES utf8mb4;
 
+DROP TABLE IF EXISTS house_documents;
+DROP TABLE IF EXISTS houses;
+DROP TABLE IF EXISTS news;
+DROP TABLE IF EXISTS documents;
 DROP TABLE IF EXISTS users;
 DROP TABLE IF EXISTS receipts;
 DROP TABLE IF EXISTS payments;
@@ -89,6 +87,69 @@ CREATE TABLE subscriptions (
   enabled tinyint(1) NOT NULL DEFAULT 1,
   PRIMARY KEY (id),
   UNIQUE KEY uniq_user_channel (user_id, channel)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ---------------------------------------------------------------- news ----
+CREATE TABLE news (
+  id int(10) unsigned NOT NULL AUTO_INCREMENT,
+  title varchar(500) NOT NULL,
+  news_date date DEFAULT NULL,
+  excerpt text,
+  content mediumtext NOT NULL,
+  is_published tinyint(1) NOT NULL DEFAULT 1,
+  created_at datetime NOT NULL DEFAULT current_timestamp(),
+  updated_at datetime NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
+  PRIMARY KEY (id),
+  KEY idx_news_date (news_date),
+  KEY idx_news_published (is_published)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ----------------------------------------------------------- documents ----
+CREATE TABLE documents (
+  id int(10) unsigned NOT NULL AUTO_INCREMENT,
+  category varchar(32) NOT NULL,
+  title varchar(500) NOT NULL,
+  doc_date date NOT NULL,
+  file_url varchar(1000) NOT NULL DEFAULT '',
+  description text,
+  is_published tinyint(1) NOT NULL DEFAULT 1,
+  created_at datetime NOT NULL DEFAULT current_timestamp(),
+  updated_at datetime NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
+  PRIMARY KEY (id),
+  KEY idx_documents_category (category),
+  KEY idx_documents_date (doc_date)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- --------------------------------------------------------------- houses ----
+CREATE TABLE houses (
+  id int(10) unsigned NOT NULL AUTO_INCREMENT,
+  slug varchar(120) NOT NULL,
+  address varchar(255) NOT NULL,
+  title varchar(255) NOT NULL DEFAULT '',
+  image_url varchar(500) NOT NULL DEFAULT '',
+  year_built varchar(20) NOT NULL DEFAULT '',
+  floors varchar(20) NOT NULL DEFAULT '',
+  total_area varchar(40) NOT NULL DEFAULT '',
+  cadastral_number varchar(80) NOT NULL DEFAULT '',
+  sort_order int(11) NOT NULL DEFAULT 0,
+  is_published tinyint(1) NOT NULL DEFAULT 1,
+  created_at datetime NOT NULL DEFAULT current_timestamp(),
+  updated_at datetime NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
+  PRIMARY KEY (id),
+  UNIQUE KEY uniq_houses_slug (slug),
+  KEY idx_houses_sort (sort_order)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ------------------------------------------------------ house_documents ----
+CREATE TABLE house_documents (
+  id int(10) unsigned NOT NULL AUTO_INCREMENT,
+  house_id int(10) unsigned NOT NULL,
+  title varchar(500) NOT NULL,
+  file_url varchar(1000) NOT NULL DEFAULT '',
+  sort_order int(11) NOT NULL DEFAULT 0,
+  PRIMARY KEY (id),
+  KEY idx_house_documents_house (house_id),
+  CONSTRAINT fk_house_documents_house FOREIGN KEY (house_id) REFERENCES houses (id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ------------------------------------------------------------- requests ----

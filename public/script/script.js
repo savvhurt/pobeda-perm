@@ -1404,6 +1404,102 @@
 
   /* ------------------------------------------------------- admin panel */
 
+  const DOCUMENT_CATEGORY_OPTIONS = [
+    { value: 'documents', label: 'Документы' },
+    { value: 'tariffs', label: 'Тарифы' },
+    { value: 'regional_operator', label: 'Региональный оператор' },
+    { value: 'major_overhaul', label: 'Капитальный ремонт' }
+  ];
+
+  // возвращаю подпись категории отчётности
+  function documentCategoryLabel(value) {
+    for (let i = 0; i < DOCUMENT_CATEGORY_OPTIONS.length; i += 1) {
+      if (DOCUMENT_CATEGORY_OPTIONS[i].value === value) return DOCUMENT_CATEGORY_OPTIONS[i].label;
+    }
+    return value || 'Документы';
+  }
+
+  // собираю HTML списка категорий отчётности
+  function documentCategoryOptionsHtml(selected) {
+    return DOCUMENT_CATEGORY_OPTIONS.map(function (item) {
+      return '<option value="' + escapeHtml(item.value) + '"' +
+        (item.value === selected ? ' selected' : '') + '>' + escapeHtml(item.label) + '</option>';
+    }).join('');
+  }
+
+  // обрезаю текст для карточки в админке
+  function adminSnippet(html, maxLength) {
+    const text = String(html || '')
+      .replace(/<br\s*\/?>/gi, ' ')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&laquo;/gi, '«')
+      .replace(/&raquo;/gi, '»')
+      .replace(/&mdash;/gi, '—')
+      .replace(/&amp;/gi, '&')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const limit = maxLength || 160;
+    return text.length > limit ? text.slice(0, limit) + '…' : text;
+  }
+
+  // делаю запрос к API админки и разбираю ответ
+  async function adminApi(url, options) {
+    const settings = options || {};
+    const fetchOptions = { method: settings.method || 'GET', headers: {} };
+    if (settings.body !== undefined) {
+      fetchOptions.headers['Content-Type'] = 'application/json';
+      fetchOptions.body = JSON.stringify(settings.body);
+    }
+    const response = await fetch(url, fetchOptions);
+    const data = await response.json().catch(function () { return null; });
+    if (response.status === 401) {
+      renderPersonalAuth();
+      throw new Error('Требуется авторизация');
+    }
+    if (!response.ok) {
+      throw new Error((data && data.error) || 'Ошибка запроса');
+    }
+    return data || {};
+  }
+
+  // показываю ошибку загрузки внутри блока
+  function adminShowError(box, error) {
+    if (!box) return;
+    box.innerHTML = '<p class="form-message error">' + escapeHtml(error && error.message ? error.message : 'Ошибка запроса') + '</p>';
+  }
+
+  // открываю окно подтверждения действия
+  function openConfirmModal(title, message, confirmLabel, onConfirm) {
+    const modal = openModal(
+      '<h2>' + escapeHtml(title) + '</h2>' +
+      '<p>' + escapeHtml(message) + '</p>' +
+      '<div class="form-message error" data-error></div>' +
+      '<div class="modal-actions">' +
+        '<button type="button" class="btn btn-outline-green" data-cancel>Отмена</button>' +
+        '<button type="button" class="btn btn-red" data-confirm>' + escapeHtml(confirmLabel || 'Подтвердить') + '</button>' +
+      '</div>',
+      { compact: true }
+    );
+    const cancel = $('[data-cancel]', modal.modal);
+    const confirm = $('[data-confirm]', modal.modal);
+    const errorBox = $('[data-error]', modal.modal);
+    if (cancel) cancel.addEventListener('click', modal.close);
+    if (confirm) {
+      confirm.addEventListener('click', async function () {
+        if (errorBox) errorBox.textContent = '';
+        confirm.disabled = true;
+        try {
+          await onConfirm();
+          modal.close();
+        } catch (error) {
+          if (errorBox) errorBox.textContent = error.message;
+          confirm.disabled = false;
+        }
+      });
+    }
+  }
+
   // рисую карточку заявки для админ-панели
   function adminRequestCardHtml(request) {
     const owner = request.user_id
@@ -1454,28 +1550,127 @@
       return;
     }
 
+    const tabs = [
+      { id: 'requests', label: 'Заявки' },
+      { id: 'feedback', label: 'Обращения' },
+      { id: 'news', label: 'Новости' },
+      { id: 'documents', label: 'Отчётность' },
+      { id: 'houses', label: 'Дома' },
+      { id: 'users', label: 'Пользователи' }
+    ];
+
     setMiddle(
       '<h2 id="pagetitle">Панель администратора</h2>' +
-      '<div class="admin-toolbar">' +
-        '<label for="admin-status-filter">Статус заявок:</label>' +
-        '<select id="admin-status-filter" class="input">' +
-          '<option value="">Все заявки</option>' +
-          '<option value="new">Новые</option>' +
-          '<option value="in_progress">В работе</option>' +
-          '<option value="done">Выполнены</option>' +
-          '<option value="cancelled">Отменены</option>' +
-        '</select>' +
+      '<div class="admin-tabs" role="tablist">' +
+        tabs.map(function (tab, index) {
+          return '<button type="button" role="tab" class="admin-tab' + (index === 0 ? ' is-active' : '') +
+            '" data-admin-tab="' + tab.id + '">' + escapeHtml(tab.label) + '</button>';
+        }).join('') +
       '</div>' +
-      '<div data-admin-requests><p>Загрузка…</p></div>' +
-      '<h2>Обращения жильцов</h2>' +
-      '<div data-admin-feedback><p>Загрузка…</p></div>'
+
+      '<section class="admin-section" data-admin-section="requests">' +
+        '<div class="admin-toolbar">' +
+          '<label for="admin-status-filter">Статус заявок:</label>' +
+          '<select id="admin-status-filter" class="input">' +
+            '<option value="">Все заявки</option>' +
+            '<option value="new">Новые</option>' +
+            '<option value="in_progress">В работе</option>' +
+            '<option value="done">Выполнены</option>' +
+            '<option value="cancelled">Отменены</option>' +
+          '</select>' +
+        '</div>' +
+        '<div data-admin-requests><p>Загрузка…</p></div>' +
+      '</section>' +
+
+      '<section class="admin-section" data-admin-section="feedback" hidden>' +
+        '<div class="admin-toolbar"><h3 class="admin-section-title">Обращения жильцов</h3></div>' +
+        '<div data-admin-feedback><p>Загрузка…</p></div>' +
+      '</section>' +
+
+      '<section class="admin-section" data-admin-section="news" hidden>' +
+        '<div class="admin-toolbar">' +
+          '<button type="button" class="btn btn-green" data-admin-news-add>Добавить новость</button>' +
+          '<span class="admin-hint">Редактор принимает HTML, предпросмотр обновляется сразу.</span>' +
+        '</div>' +
+        '<div data-admin-news-list><p>Загрузка…</p></div>' +
+      '</section>' +
+
+      '<section class="admin-section" data-admin-section="documents" hidden>' +
+        '<div class="admin-toolbar">' +
+          '<button type="button" class="btn btn-green" data-admin-doc-add>Добавить документ</button>' +
+          '<label for="admin-doc-category-filter">Категория:</label>' +
+          '<select id="admin-doc-category-filter" class="input" data-admin-doc-filter>' +
+            '<option value="">Все категории</option>' +
+            documentCategoryOptionsHtml('') +
+          '</select>' +
+        '</div>' +
+        '<div data-admin-docs-list><p>Загрузка…</p></div>' +
+      '</section>' +
+
+      '<section class="admin-section" data-admin-section="houses" hidden>' +
+        '<div class="admin-toolbar">' +
+          '<button type="button" class="btn btn-green" data-admin-house-add>Добавить дом</button>' +
+          '<span class="admin-hint">У дома можно указать фотографию, характеристики и список документов.</span>' +
+        '</div>' +
+        '<div data-admin-houses-list><p>Загрузка…</p></div>' +
+      '</section>' +
+
+      '<section class="admin-section" data-admin-section="users" hidden>' +
+        '<div class="admin-toolbar">' +
+          '<span class="admin-hint">Учётные записи жильцов: редактирование, блокировка и удаление.</span>' +
+        '</div>' +
+        '<div data-admin-users-list><p>Загрузка…</p></div>' +
+      '</section>'
     );
 
     const middle = getMiddleColumn();
     if (!middle) return;
+    const sectionEls = $$('[data-admin-section]', middle);
+    const tabsEls = $$('[data-admin-tab]', middle);
     const list = $('[data-admin-requests]', middle);
     const filter = $('#admin-status-filter', middle);
     const feedbackBox = $('[data-admin-feedback]', middle);
+    const newsSection = $('[data-admin-section="news"]', middle);
+    const newsList = $('[data-admin-news-list]', middle);
+    const docsSection = $('[data-admin-section="documents"]', middle);
+    const docsList = $('[data-admin-docs-list]', middle);
+    const docFilter = $('[data-admin-doc-filter]', middle);
+    const housesSection = $('[data-admin-section="houses"]', middle);
+    const housesList = $('[data-admin-houses-list]', middle);
+    const usersSection = $('[data-admin-section="users"]', middle);
+    const usersList = $('[data-admin-users-list]', middle);
+
+    const loadedTabs = {};
+    let adminNews = [];
+    let adminDocuments = [];
+    let adminHouses = [];
+    let adminUsers = [];
+
+    const loaders = {
+      requests: loadAdminRequests,
+      feedback: loadAdminFeedback,
+      news: loadAdminNews,
+      documents: loadAdminDocuments,
+      houses: loadAdminHouses,
+      users: loadAdminUsers
+    };
+
+    // переключаю вкладку админки
+    async function activateTab(tabId) {
+      tabsEls.forEach(function (tab) {
+        tab.classList.toggle('is-active', tab.getAttribute('data-admin-tab') === tabId);
+      });
+      sectionEls.forEach(function (section) {
+        section.hidden = section.getAttribute('data-admin-section') !== tabId;
+      });
+      if (!loadedTabs[tabId] && loaders[tabId]) {
+        loadedTabs[tabId] = true;
+        await loaders[tabId]();
+      } else if (loaders[tabId] && loadedTabs[tabId]) {
+        loadedTabs[tabId] = true;
+        if (tabId !== 'requests' && tabId !== 'documents') await loaders[tabId]();
+      }
+    }
 
     // загружаю список заявок с учётом фильтра
     async function loadAdminRequests() {
@@ -1483,21 +1678,13 @@
       list.innerHTML = '<p>Загрузка…</p>';
       try {
         const url = '/api/admin/requests' + (filter && filter.value ? '?status=' + encodeURIComponent(filter.value) : '');
-        const response = await fetch(url);
-        const data = await response.json().catch(function () { return null; });
-        if (!response.ok) {
-          if (response.status === 401) {
-            renderPersonalAuth();
-            return;
-          }
-          throw new Error((data && data.error) || 'Ошибка запроса');
-        }
-        const requests = (data && data.requests) || [];
+        const data = await adminApi(url);
+        const requests = data.requests || [];
         list.innerHTML = requests.length
           ? requests.map(adminRequestCardHtml).join('')
           : '<p>Заявок нет.</p>';
       } catch (error) {
-        list.innerHTML = '<p class="form-message error">' + escapeHtml(error.message) + '</p>';
+        adminShowError(list, error);
       }
     }
 
@@ -1505,10 +1692,8 @@
     async function loadAdminFeedback() {
       if (!feedbackBox) return;
       try {
-        const response = await fetch('/api/admin/feedback');
-        const data = await response.json().catch(function () { return null; });
-        if (!response.ok) throw new Error((data && data.error) || 'Ошибка запроса');
-        const feedback = (data && data.feedback) || [];
+        const data = await adminApi('/api/admin/feedback');
+        const feedback = data.feedback || [];
         feedbackBox.innerHTML = feedback.length
           ? feedback.map(function (item) {
               return '<div class="account-panel admin-feedback-card">' +
@@ -1519,9 +1704,696 @@
             }).join('')
           : '<p>Обращений нет.</p>';
       } catch (error) {
-        feedbackBox.innerHTML = '<p class="form-message error">' + escapeHtml(error.message) + '</p>';
+        adminShowError(feedbackBox, error);
       }
     }
+
+    /* ---------------------------------------------------- новости */
+
+    // показываю карточки новостей в админке
+    function renderAdminNews() {
+      if (!newsList) return;
+      if (!adminNews.length) {
+        newsList.innerHTML = '<p>Новостей пока нет.</p>';
+        return;
+      }
+      newsList.innerHTML = adminNews.map(function (item) {
+        const dateLine = item.news_date ? escapeHtml(formatShortDate(item.news_date)) : 'Без даты';
+        const excerpt = item.excerpt ? adminSnippet(item.excerpt, 180) : adminSnippet(item.content, 180);
+        return '<div class="admin-card" data-news-card="' + escapeHtml(item.id) + '">' +
+          '<div class="admin-card-main">' +
+            '<h3>' + escapeHtml(item.title) + '</h3>' +
+            '<p class="meta">' + dateLine + ' · ' +
+              (item.is_published ? '<span class="status-badge status-done">Опубликовано</span>' : '<span class="status-badge status-new">Черновик</span>') +
+            '</p>' +
+            (excerpt ? '<p class="admin-snippet">' + escapeHtml(excerpt) + '</p>' : '') +
+          '</div>' +
+          '<div class="admin-card-actions">' +
+            '<button type="button" class="btn btn-outline-green btn-sm" data-news-edit="' + escapeHtml(item.id) + '">Редактировать</button>' +
+            '<button type="button" class="btn btn-red btn-sm" data-news-delete="' + escapeHtml(item.id) + '">Удалить</button>' +
+          '</div>' +
+        '</div>';
+      }).join('');
+    }
+
+    // загружаю новости для админки
+    async function loadAdminNews() {
+      if (!newsList) return;
+      newsList.innerHTML = '<p>Загрузка…</p>';
+      try {
+        const data = await adminApi('/api/admin/news');
+        adminNews = data.news || [];
+        renderAdminNews();
+      } catch (error) {
+        adminShowError(newsList, error);
+      }
+    }
+
+    // открываю форму создания или редактирования новости
+    function openNewsModal(item) {
+      const editing = !!item;
+      const data = item || {
+        title: '', news_date: '', excerpt: '', content: '', is_published: true
+      };
+      const modal = openModal(
+        '<h2>' + (editing ? 'Редактирование новости' : 'Новая новость') + '</h2>' +
+        '<form id="admin-news-form">' +
+          '<div class="form-grid">' +
+            '<div class="field wide"><label>Заголовок <span class="required">*</span></label>' +
+              '<input type="text" name="title" maxlength="500" required value="' + escapeHtml(data.title || '') + '"></div>' +
+            '<div class="field"><label>Дата публикации</label>' +
+              '<input type="date" name="news_date" value="' + escapeHtml(data.news_date || '') + '"></div>' +
+            '<div class="field full"><label>Краткий анонс</label>' +
+              '<textarea name="excerpt" rows="2">' + escapeHtml(data.excerpt || '') + '</textarea></div>' +
+            '<div class="field full"><label>Текст новости (HTML) <span class="required">*</span></label>' +
+              '<textarea name="content" class="admin-html-editor" rows="12" required>' + escapeHtml(data.content || '') + '</textarea></div>' +
+            '<div class="field full"><label>Предпросмотр</label>' +
+              '<div class="admin-html-preview" data-news-preview></div></div>' +
+            '<div class="field full"><label class="admin-checkbox-label">' +
+              '<input type="checkbox" name="is_published"' + (data.is_published !== false ? ' checked' : '') + '> Опубликовано' +
+            '</label></div>' +
+          '</div>' +
+          '<div class="form-message error" data-error></div>' +
+          '<div class="modal-actions">' +
+            '<button type="button" class="btn btn-outline-green" data-cancel>Отмена</button>' +
+            '<button type="submit" class="btn btn-green">' + (editing ? 'Сохранить' : 'Создать') + '</button>' +
+          '</div>' +
+        '</form>'
+      );
+      const form = $('#admin-news-form', modal.modal);
+      const preview = $('[data-news-preview]', form);
+      const errorBox = $('[data-error]', form);
+      const contentField = form.elements.content;
+
+      // обновляю предпросмотр HTML новости
+      function updatePreview() {
+        if (!preview) return;
+        const titleValue = val(form, 'title');
+        const dateValue = val(form, 'news_date');
+        const contentValue = contentField ? contentField.value : '';
+        const dateParts = dateValue ? dateValue.split('-') : [];
+        const dateRu = dateParts.length === 3 ? dateParts[2] + '.' + dateParts[1] + '.' + dateParts[0] : '';
+        preview.innerHTML =
+          (titleValue ? '<h3 class="admin-preview-title">' + escapeHtml(titleValue) + '</h3>' : '') +
+          '<div class="news-detail">' +
+            (dateRu ? '<div class="news-date-time">' + escapeHtml(dateRu) + '</div>' : '') +
+            (contentValue || '<p>Текст новости появится здесь.</p>') +
+          '</div>';
+      }
+
+      if (contentField) contentField.addEventListener('input', updatePreview);
+      const titleField = form.elements.title;
+      if (titleField) titleField.addEventListener('input', updatePreview);
+      const dateField = form.elements.news_date;
+      if (dateField) dateField.addEventListener('input', updatePreview);
+      updatePreview();
+
+      const cancel = $('[data-cancel]', form);
+      if (cancel) cancel.addEventListener('click', modal.close);
+      form.addEventListener('submit', async function (event) {
+        event.preventDefault();
+        if (errorBox) errorBox.textContent = '';
+        const submit = $('button[type="submit"]', form);
+        if (submit) submit.disabled = true;
+        try {
+          const payload = {
+            title: val(form, 'title'),
+            news_date: val(form, 'news_date'),
+            excerpt: form.elements.excerpt ? form.elements.excerpt.value : '',
+            content: contentField ? contentField.value : '',
+            is_published: isChecked(form, 'is_published')
+          };
+          await adminApi('/api/admin/news' + (editing ? '/' + encodeURIComponent(item.id) : ''), {
+            method: editing ? 'PATCH' : 'POST',
+            body: payload
+          });
+          modal.close();
+          toast(editing ? 'Новость сохранена' : 'Новость создана');
+          await loadAdminNews();
+        } catch (error) {
+          if (errorBox) errorBox.textContent = error.message;
+          if (submit) submit.disabled = false;
+        }
+      });
+    }
+
+    if (newsSection) {
+      newsSection.addEventListener('click', async function (event) {
+        const add = event.target.closest('[data-admin-news-add]');
+        if (add) {
+          openNewsModal(null);
+          return;
+        }
+        const edit = event.target.closest('[data-news-edit]');
+        if (edit) {
+          const id = String(edit.getAttribute('data-news-edit'));
+          const item = adminNews.find(function (row) { return String(row.id) === id; });
+          if (item) openNewsModal(item);
+          return;
+        }
+        const remove = event.target.closest('[data-news-delete]');
+        if (remove) {
+          const id = String(remove.getAttribute('data-news-delete'));
+          const item = adminNews.find(function (row) { return String(row.id) === id; });
+          openConfirmModal(
+            'Удалить новость?',
+            'Новость «' + (item ? item.title : id) + '» будет удалена без возможности восстановления.',
+            'Удалить',
+            async function () {
+              await adminApi('/api/admin/news/' + encodeURIComponent(id), { method: 'DELETE' });
+              toast('Новость удалена');
+              await loadAdminNews();
+            }
+          );
+        }
+      });
+    }
+
+    /* -------------------------------------------------- отчётность */
+
+    // показываю карточки документов в админке
+    function renderAdminDocuments() {
+      if (!docsList) return;
+      const selectedCategory = docFilter ? docFilter.value : '';
+      const items = selectedCategory
+        ? adminDocuments.filter(function (row) { return row.category === selectedCategory; })
+        : adminDocuments;
+      if (!items.length) {
+        docsList.innerHTML = '<p>Документов пока нет.</p>';
+        return;
+      }
+      docsList.innerHTML = items.map(function (item) {
+        const url = item.url || '';
+        return '<div class="admin-card" data-doc-card="' + escapeHtml(item.id) + '">' +
+          '<div class="admin-card-main">' +
+            '<h3>' +
+              (url
+                ? '<a href="' + escapeHtml(url) + '" target="_blank" rel="noopener">' + escapeHtml(item.title) + '</a>'
+                : escapeHtml(item.title)) +
+            '</h3>' +
+            '<p class="meta">' + escapeHtml(formatShortDate(item.doc_date)) + ' · ' +
+              '<span class="admin-badge">' + escapeHtml(documentCategoryLabel(item.category)) + '</span> · ' +
+              (item.is_published ? '<span class="status-badge status-done">Опубликован</span>' : '<span class="status-badge status-new">Черновик</span>') +
+            '</p>' +
+            (item.description ? '<p class="admin-snippet">' + escapeHtml(adminSnippet(item.description, 180)) + '</p>' : '') +
+          '</div>' +
+          '<div class="admin-card-actions">' +
+            '<button type="button" class="btn btn-outline-green btn-sm" data-doc-edit="' + escapeHtml(item.id) + '">Редактировать</button>' +
+            '<button type="button" class="btn btn-red btn-sm" data-doc-delete="' + escapeHtml(item.id) + '">Удалить</button>' +
+          '</div>' +
+        '</div>';
+      }).join('');
+    }
+
+    // загружаю документы для админки
+    async function loadAdminDocuments() {
+      if (!docsList) return;
+      docsList.innerHTML = '<p>Загрузка…</p>';
+      try {
+        const data = await adminApi('/api/admin/documents');
+        adminDocuments = data.documents || [];
+        renderAdminDocuments();
+      } catch (error) {
+        adminShowError(docsList, error);
+      }
+    }
+
+    // открываю форму создания или редактирования документа
+    function openDocumentModal(item) {
+      const editing = !!item;
+      const data = item || {
+        category: 'documents', title: '', doc_date: '', file_url: '', description: '', is_published: true
+      };
+      const modal = openModal(
+        '<h2>' + (editing ? 'Редактирование документа' : 'Новый документ') + '</h2>' +
+        '<form id="admin-doc-form">' +
+          '<div class="form-grid">' +
+            '<div class="field"><label>Категория <span class="required">*</span></label>' +
+              '<select name="category" required>' + documentCategoryOptionsHtml(data.category || 'documents') + '</select></div>' +
+            '<div class="field wide"><label>Название <span class="required">*</span></label>' +
+              '<input type="text" name="title" maxlength="500" required value="' + escapeHtml(data.title || '') + '"></div>' +
+            '<div class="field"><label>Дата документа <span class="required">*</span></label>' +
+              '<input type="date" name="doc_date" required value="' + escapeHtml(data.doc_date || '') + '"></div>' +
+            '<div class="field wide"><label>Ссылка на файл</label>' +
+              '<input type="text" name="file_url" maxlength="1000" placeholder="/pdfs/..." value="' + escapeHtml(data.file_url || '') + '"></div>' +
+            '<div class="field full"><label>Описание</label>' +
+              '<textarea name="description" rows="4">' + escapeHtml(data.description || '') + '</textarea></div>' +
+            '<div class="field full"><label class="admin-checkbox-label">' +
+              '<input type="checkbox" name="is_published"' + (data.is_published !== false ? ' checked' : '') + '> Опубликован' +
+            '</label></div>' +
+          '</div>' +
+          '<div class="form-message error" data-error></div>' +
+          '<div class="modal-actions">' +
+            '<button type="button" class="btn btn-outline-green" data-cancel>Отмена</button>' +
+            '<button type="submit" class="btn btn-green">' + (editing ? 'Сохранить' : 'Создать') + '</button>' +
+          '</div>' +
+        '</form>'
+      );
+      const form = $('#admin-doc-form', modal.modal);
+      const errorBox = $('[data-error]', form);
+      const cancel = $('[data-cancel]', form);
+      if (cancel) cancel.addEventListener('click', modal.close);
+      form.addEventListener('submit', async function (event) {
+        event.preventDefault();
+        if (errorBox) errorBox.textContent = '';
+        const submit = $('button[type="submit"]', form);
+        if (submit) submit.disabled = true;
+        try {
+          const payload = {
+            category: val(form, 'category'),
+            title: val(form, 'title'),
+            doc_date: val(form, 'doc_date'),
+            file_url: val(form, 'file_url'),
+            description: form.elements.description ? form.elements.description.value : '',
+            is_published: isChecked(form, 'is_published')
+          };
+          await adminApi('/api/admin/documents' + (editing ? '/' + encodeURIComponent(item.id) : ''), {
+            method: editing ? 'PATCH' : 'POST',
+            body: payload
+          });
+          modal.close();
+          toast(editing ? 'Документ сохранён' : 'Документ создан');
+          await loadAdminDocuments();
+        } catch (error) {
+          if (errorBox) errorBox.textContent = error.message;
+          if (submit) submit.disabled = false;
+        }
+      });
+    }
+
+    if (docsSection) {
+      docsSection.addEventListener('click', async function (event) {
+        const add = event.target.closest('[data-admin-doc-add]');
+        if (add) {
+          openDocumentModal(null);
+          return;
+        }
+        const edit = event.target.closest('[data-doc-edit]');
+        if (edit) {
+          const id = String(edit.getAttribute('data-doc-edit'));
+          const item = adminDocuments.find(function (row) { return String(row.id) === id; });
+          if (item) openDocumentModal(item);
+          return;
+        }
+        const remove = event.target.closest('[data-doc-delete]');
+        if (remove) {
+          const id = String(remove.getAttribute('data-doc-delete'));
+          const item = adminDocuments.find(function (row) { return String(row.id) === id; });
+          openConfirmModal(
+            'Удалить документ?',
+            'Документ «' + (item ? item.title : id) + '» будет удалён без возможности восстановления.',
+            'Удалить',
+            async function () {
+              await adminApi('/api/admin/documents/' + encodeURIComponent(id), { method: 'DELETE' });
+              toast('Документ удалён');
+              await loadAdminDocuments();
+            }
+          );
+        }
+      });
+    }
+    if (docFilter) docFilter.addEventListener('change', renderAdminDocuments);
+
+    /* ------------------------------------------------------- дома */
+
+    // показываю карточки домов в админке
+    function renderAdminHouses() {
+      if (!housesList) return;
+      if (!adminHouses.length) {
+        housesList.innerHTML = '<p>Домов пока нет.</p>';
+        return;
+      }
+      housesList.innerHTML = adminHouses.map(function (item) {
+        const docs = item.documents || [];
+        return '<div class="admin-card admin-house-card" data-house-card="' + escapeHtml(item.id) + '">' +
+          (item.image_url
+            ? '<img class="admin-house-thumb" src="' + escapeHtml(item.image_url) + '" alt="' + escapeHtml(item.address || '') + '">'
+            : '<div class="admin-house-thumb admin-house-thumb-empty">Нет фото</div>') +
+          '<div class="admin-card-main">' +
+            '<h3><a href="/houses/' + encodeURIComponent(item.slug) + '/" target="_blank" rel="noopener">' +
+              escapeHtml(item.title || ('МКД ' + (item.address || ''))) + '</a></h3>' +
+            '<p class="meta">' + escapeHtml(item.address || '') + ' · URL: /houses/' +
+              escapeHtml(item.slug) + '/ · Порядок: ' + escapeHtml(item.sort_order) + '</p>' +
+            '<p class="meta">' +
+              (item.year_built ? 'Год: ' + escapeHtml(item.year_built) + ' · ' : '') +
+              (item.floors ? 'Этажей: ' + escapeHtml(item.floors) + ' · ' : '') +
+              (item.total_area ? 'Площадь: ' + escapeHtml(item.total_area) + ' м² · ' : '') +
+              'Документов: ' + docs.length + ' · ' +
+              (item.is_published ? '<span class="status-badge status-done">Опубликован</span>' : '<span class="status-badge status-new">Черновик</span>') +
+            '</p>' +
+          '</div>' +
+          '<div class="admin-card-actions">' +
+            '<button type="button" class="btn btn-outline-green btn-sm" data-house-edit="' + escapeHtml(item.id) + '">Редактировать</button>' +
+            '<button type="button" class="btn btn-red btn-sm" data-house-delete="' + escapeHtml(item.id) + '">Удалить</button>' +
+          '</div>' +
+        '</div>';
+      }).join('');
+    }
+
+    // загружаю дома для админки
+    async function loadAdminHouses() {
+      if (!housesList) return;
+      housesList.innerHTML = '<p>Загрузка…</p>';
+      try {
+        const data = await adminApi('/api/admin/houses');
+        adminHouses = data.houses || [];
+        renderAdminHouses();
+      } catch (error) {
+        adminShowError(housesList, error);
+      }
+    }
+
+    // собираю HTML строки документа дома
+    function houseDocRowHtml(doc) {
+      const data = doc || { title: '', file_url: '' };
+      return '<div class="admin-doc-row" data-house-doc>' +
+        '<div class="field"><label>Название документа</label>' +
+          '<input type="text" data-house-doc-title maxlength="500" value="' + escapeHtml(data.title || '') + '"></div>' +
+        '<div class="field"><label>Ссылка на файл</label>' +
+          '<input type="text" data-house-doc-url maxlength="1000" placeholder="/pdfs/..." value="' + escapeHtml(data.file_url || '') + '"></div>' +
+        '<button type="button" class="btn btn-red btn-sm" data-remove-house-doc>Удалить</button>' +
+      '</div>';
+    }
+
+    // открываю форму создания или редактирования дома
+    function openHouseModal(item) {
+      const editing = !!item;
+      const data = item || {
+        slug: '', address: '', title: '', image_url: '', year_built: '', floors: '',
+        total_area: '', cadastral_number: '', sort_order: 0, is_published: true, documents: []
+      };
+      const docs = data.documents || [];
+      const modal = openModal(
+        '<h2>' + (editing ? 'Редактирование дома' : 'Новый дом') + '</h2>' +
+        '<form id="admin-house-form">' +
+          '<div class="form-grid">' +
+            '<div class="field wide"><label>Адрес <span class="required">*</span></label>' +
+              '<input type="text" name="address" maxlength="255" required value="' + escapeHtml(data.address || '') + '"></div>' +
+            '<div class="field"><label>URL-идентификатор</label>' +
+              '<input type="text" name="slug" maxlength="120" pattern="[A-Za-z0-9_-]*" placeholder="например, Permskaya-46" value="' + escapeHtml(data.slug || '') + '"></div>' +
+            '<div class="field wide"><label>Заголовок страницы</label>' +
+              '<input type="text" name="title" maxlength="255" placeholder="МКД г. Пермь, ул. ..." value="' + escapeHtml(data.title || '') + '"></div>' +
+            '<div class="field"><label>Ссылка на фото</label>' +
+              '<input type="text" name="image_url" maxlength="500" placeholder="/images/..." value="' + escapeHtml(data.image_url || '') + '"></div>' +
+            '<div class="field"><label>Год постройки</label>' +
+              '<input type="text" name="year_built" maxlength="20" value="' + escapeHtml(data.year_built || '') + '"></div>' +
+            '<div class="field"><label>Количество этажей</label>' +
+              '<input type="text" name="floors" maxlength="20" value="' + escapeHtml(data.floors || '') + '"></div>' +
+            '<div class="field"><label>Общая площадь, м²</label>' +
+              '<input type="text" name="total_area" maxlength="40" value="' + escapeHtml(data.total_area || '') + '"></div>' +
+            '<div class="field"><label>Кадастровый номер</label>' +
+              '<input type="text" name="cadastral_number" maxlength="80" value="' + escapeHtml(data.cadastral_number || '') + '"></div>' +
+            '<div class="field"><label>Порядок сортировки</label>' +
+              '<input type="number" name="sort_order" value="' + escapeHtml(data.sort_order != null ? data.sort_order : 0) + '"></div>' +
+            '<div class="field full"><label class="admin-checkbox-label">' +
+              '<input type="checkbox" name="is_published"' + (data.is_published !== false ? ' checked' : '') + '> Опубликован' +
+            '</label></div>' +
+            '<div class="field full">' +
+              '<div class="admin-docs-head"><label>Документы дома</label>' +
+                '<button type="button" class="btn btn-outline-green btn-sm" data-add-house-doc>Добавить документ</button></div>' +
+              '<div class="admin-docs-list" data-house-docs>' +
+                (docs.length ? docs.map(houseDocRowHtml).join('') : houseDocRowHtml(null)) +
+              '</div>' +
+            '</div>' +
+          '</div>' +
+          '<div class="form-message error" data-error></div>' +
+          '<div class="modal-actions">' +
+            '<button type="button" class="btn btn-outline-green" data-cancel>Отмена</button>' +
+            '<button type="submit" class="btn btn-green">' + (editing ? 'Сохранить' : 'Создать') + '</button>' +
+          '</div>' +
+        '</form>'
+      );
+      const form = $('#admin-house-form', modal.modal);
+      const errorBox = $('[data-error]', form);
+      const docsContainer = $('[data-house-docs]', form);
+      const cancel = $('[data-cancel]', form);
+      const addDoc = $('[data-add-house-doc]', form);
+      if (cancel) cancel.addEventListener('click', modal.close);
+      if (addDoc && docsContainer) {
+        addDoc.addEventListener('click', function () {
+          docsContainer.insertAdjacentHTML('beforeend', houseDocRowHtml(null));
+        });
+      }
+      if (docsContainer) {
+        docsContainer.addEventListener('click', function (event) {
+          const remove = event.target.closest('[data-remove-house-doc]');
+          if (!remove) return;
+          const row = remove.closest('[data-house-doc]');
+          if (row) row.remove();
+        });
+      }
+      form.addEventListener('submit', async function (event) {
+        event.preventDefault();
+        if (errorBox) errorBox.textContent = '';
+        const submit = $('button[type="submit"]', form);
+        if (submit) submit.disabled = true;
+        try {
+          const documents = $$('[data-house-doc]', form).map(function (row) {
+            const titleField = $('[data-house-doc-title]', row);
+            const urlField = $('[data-house-doc-url]', row);
+            return {
+              title: titleField ? titleField.value.trim() : '',
+              file_url: urlField ? urlField.value.trim() : ''
+            };
+          }).filter(function (doc) {
+            return doc.title || doc.file_url;
+          });
+          const payload = {
+            slug: val(form, 'slug'),
+            address: val(form, 'address'),
+            title: val(form, 'title'),
+            image_url: val(form, 'image_url'),
+            year_built: val(form, 'year_built'),
+            floors: val(form, 'floors'),
+            total_area: val(form, 'total_area'),
+            cadastral_number: val(form, 'cadastral_number'),
+            sort_order: val(form, 'sort_order'),
+            is_published: isChecked(form, 'is_published'),
+            documents: documents
+          };
+          await adminApi('/api/admin/houses' + (editing ? '/' + encodeURIComponent(item.id) : ''), {
+            method: editing ? 'PATCH' : 'POST',
+            body: payload
+          });
+          modal.close();
+          toast(editing ? 'Дом сохранён' : 'Дом создан');
+          await loadAdminHouses();
+        } catch (error) {
+          if (errorBox) errorBox.textContent = error.message;
+          if (submit) submit.disabled = false;
+        }
+      });
+    }
+
+    if (housesSection) {
+      housesSection.addEventListener('click', async function (event) {
+        const add = event.target.closest('[data-admin-house-add]');
+        if (add) {
+          openHouseModal(null);
+          return;
+        }
+        const edit = event.target.closest('[data-house-edit]');
+        if (edit) {
+          const id = String(edit.getAttribute('data-house-edit'));
+          const item = adminHouses.find(function (row) { return String(row.id) === id; });
+          if (item) openHouseModal(item);
+          return;
+        }
+        const remove = event.target.closest('[data-house-delete]');
+        if (remove) {
+          const id = String(remove.getAttribute('data-house-delete'));
+          const item = adminHouses.find(function (row) { return String(row.id) === id; });
+          openConfirmModal(
+            'Удалить дом?',
+            'Дом «' + (item ? (item.title || item.address) : id) + '» и его документы будут удалены без возможности восстановления.',
+            'Удалить',
+            async function () {
+              await adminApi('/api/admin/houses/' + encodeURIComponent(id), { method: 'DELETE' });
+              toast('Дом удалён');
+              await loadAdminHouses();
+            }
+          );
+        }
+      });
+    }
+
+    /* ----------------------------------------------- пользователи */
+
+    // показываю карточки пользователей в админке
+    function renderAdminUsers() {
+      if (!usersList) return;
+      if (!adminUsers.length) {
+        usersList.innerHTML = '<p>Пользователей нет.</p>';
+        return;
+      }
+      usersList.innerHTML = adminUsers.map(function (item) {
+        const isSelf = state.user && Number(state.user.id) === Number(item.id);
+        const active = !!item.is_active;
+        return '<div class="admin-card" data-user-card="' + escapeHtml(item.id) + '">' +
+          '<div class="admin-card-main">' +
+            '<h3>' + escapeHtml(item.login) +
+              (isSelf ? ' <span class="admin-badge">это вы</span>' : '') +
+              ' <span class="admin-badge">' + escapeHtml(item.role === 'admin' ? 'Администратор' : 'Пользователь') + '</span> ' +
+              (active ? '<span class="status-badge status-done">Активен</span>' : '<span class="status-badge status-cancelled">Заблокирован</span>') +
+            '</h3>' +
+            '<p class="meta">' + escapeHtml(item.email || '') +
+              (item.full_name ? ' · ' + escapeHtml(item.full_name) : '') +
+              (item.phone ? ' · ' + escapeHtml(item.phone) : '') + '</p>' +
+            '<p class="meta">' +
+              (item.address ? escapeHtml(item.address) : 'Адрес не указан') +
+              (item.account_number ? ' · Лицевой счёт: ' + escapeHtml(item.account_number) : '') +
+              (item.created_at ? ' · Создан: ' + escapeHtml(formatShortDate(item.created_at)) : '') +
+            '</p>' +
+          '</div>' +
+          '<div class="admin-card-actions">' +
+            '<button type="button" class="btn btn-outline-green btn-sm" data-user-edit="' + escapeHtml(item.id) + '">Редактировать</button>' +
+            '<button type="button" class="btn btn-dark btn-sm" data-user-toggle="' + escapeHtml(item.id) + '" data-user-active="' + (active ? '1' : '0') + '">' +
+              (active ? 'Заблокировать' : 'Активировать') + '</button>' +
+            '<button type="button" class="btn btn-red btn-sm" data-user-delete="' + escapeHtml(item.id) + '">Удалить</button>' +
+          '</div>' +
+        '</div>';
+      }).join('');
+    }
+
+    // загружаю пользователей для админки
+    async function loadAdminUsers() {
+      if (!usersList) return;
+      usersList.innerHTML = '<p>Загрузка…</p>';
+      try {
+        const data = await adminApi('/api/admin/users');
+        adminUsers = data.users || [];
+        renderAdminUsers();
+      } catch (error) {
+        adminShowError(usersList, error);
+      }
+    }
+
+    // открываю форму редактирования пользователя
+    function openUserModal(item) {
+      const modal = openModal(
+        '<h2>Редактирование пользователя</h2>' +
+        '<form id="admin-user-form">' +
+          '<div class="form-grid">' +
+            '<div class="field"><label>Логин <span class="required">*</span></label>' +
+              '<input type="text" name="login" maxlength="64" required value="' + escapeHtml(item.login || '') + '"></div>' +
+            '<div class="field"><label>E-mail <span class="required">*</span></label>' +
+              '<input type="email" name="email" maxlength="190" required value="' + escapeHtml(item.email || '') + '"></div>' +
+            '<div class="field"><label>Роль</label>' +
+              '<select name="role">' +
+                '<option value="user"' + (item.role === 'admin' ? '' : ' selected') + '>Пользователь</option>' +
+                '<option value="admin"' + (item.role === 'admin' ? ' selected' : '') + '>Администратор</option>' +
+              '</select></div>' +
+            '<div class="field wide"><label>ФИО</label>' +
+              '<input type="text" name="full_name" maxlength="190" value="' + escapeHtml(item.full_name || '') + '"></div>' +
+            '<div class="field"><label>Телефон</label>' +
+              '<input type="text" name="phone" maxlength="40" value="' + escapeHtml(item.phone || '') + '"></div>' +
+            '<div class="field wide"><label>Адрес</label>' +
+              '<input type="text" name="address" maxlength="255" value="' + escapeHtml(item.address || '') + '"></div>' +
+            '<div class="field"><label>Помещение</label>' +
+              '<input type="text" name="premises" maxlength="40" value="' + escapeHtml(item.premises || '') + '"></div>' +
+            '<div class="field"><label>Лицевой счёт</label>' +
+              '<input type="text" name="account_number" maxlength="64" value="' + escapeHtml(item.account_number || '') + '"></div>' +
+            '<div class="field full"><label>Новый пароль</label>' +
+              '<input type="password" name="password" minlength="6" maxlength="72" autocomplete="new-password" placeholder="Оставьте пустым, чтобы не менять пароль"></div>' +
+          '</div>' +
+          '<p class="admin-hint">Для блокировки или активации используйте отдельную кнопку в списке пользователей.</p>' +
+          '<div class="form-message error" data-error></div>' +
+          '<div class="modal-actions">' +
+            '<button type="button" class="btn btn-outline-green" data-cancel>Отмена</button>' +
+            '<button type="submit" class="btn btn-green">Сохранить</button>' +
+          '</div>' +
+        '</form>'
+      );
+      const form = $('#admin-user-form', modal.modal);
+      const errorBox = $('[data-error]', form);
+      const cancel = $('[data-cancel]', form);
+      if (cancel) cancel.addEventListener('click', modal.close);
+      form.addEventListener('submit', async function (event) {
+        event.preventDefault();
+        if (errorBox) errorBox.textContent = '';
+        const submit = $('button[type="submit"]', form);
+        if (submit) submit.disabled = true;
+        try {
+          const payload = {
+            login: val(form, 'login'),
+            email: val(form, 'email'),
+            role: val(form, 'role'),
+            full_name: val(form, 'full_name'),
+            phone: val(form, 'phone'),
+            address: val(form, 'address'),
+            premises: val(form, 'premises'),
+            account_number: val(form, 'account_number')
+          };
+          const password = val(form, 'password');
+          if (password) payload.password = password;
+          await adminApi('/api/admin/users/' + encodeURIComponent(item.id), {
+            method: 'PATCH',
+            body: payload
+          });
+          modal.close();
+          toast('Пользователь сохранён');
+          await loadAdminUsers();
+        } catch (error) {
+          if (errorBox) errorBox.textContent = error.message;
+          if (submit) submit.disabled = false;
+        }
+      });
+    }
+
+    if (usersSection) {
+      usersSection.addEventListener('click', async function (event) {
+        const edit = event.target.closest('[data-user-edit]');
+        if (edit) {
+          const id = String(edit.getAttribute('data-user-edit'));
+          const item = adminUsers.find(function (row) { return String(row.id) === id; });
+          if (item) openUserModal(item);
+          return;
+        }
+        const toggle = event.target.closest('[data-user-toggle]');
+        if (toggle) {
+          const id = String(toggle.getAttribute('data-user-toggle'));
+          const item = adminUsers.find(function (row) { return String(row.id) === id; });
+          if (!item) return;
+          const nextActive = !item.is_active;
+          toggle.disabled = true;
+          try {
+            await adminApi('/api/admin/users/' + encodeURIComponent(id), {
+              method: 'PATCH',
+              body: { is_active: nextActive }
+            });
+            toast(nextActive ? 'Пользователь активирован' : 'Пользователь заблокирован');
+            await loadAdminUsers();
+          } catch (error) {
+            toast(error.message, 'error');
+            toggle.disabled = false;
+          }
+          return;
+        }
+        const remove = event.target.closest('[data-user-delete]');
+        if (remove) {
+          const id = String(remove.getAttribute('data-user-delete'));
+          const item = adminUsers.find(function (row) { return String(row.id) === id; });
+          openConfirmModal(
+            'Удалить пользователя?',
+            'Учётная запись «' + (item ? item.login : id) + '» будет удалена вместе со счётчиками, квитанциями, платежами и подписками. Заявки и обращения останутся обезличенными.',
+            'Удалить',
+            async function () {
+              await adminApi('/api/admin/users/' + encodeURIComponent(id), { method: 'DELETE' });
+              toast('Пользователь удалён');
+              await loadAdminUsers();
+            }
+          );
+        }
+      });
+    }
+
+    /* ------------------------------------------------- вкладки */
+
+    tabsEls.forEach(function (tab) {
+      tab.addEventListener('click', function () {
+        activateTab(tab.getAttribute('data-admin-tab'));
+      });
+    });
 
     // меняю статус заявки по кнопке
     if (list) {
@@ -1532,13 +2404,10 @@
         const status = button.getAttribute('data-admin-status');
         button.disabled = true;
         try {
-          const response = await fetch('/api/admin/requests/' + encodeURIComponent(id), {
+          await adminApi('/api/admin/requests/' + encodeURIComponent(id), {
             method: 'PATCH',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ status: status })
+            body: { status: status }
           });
-          const data = await response.json().catch(function () { return null; });
-          if (!response.ok) throw new Error((data && data.error) || 'Ошибка запроса');
           toast('Статус заявки изменён');
           await loadAdminRequests();
         } catch (error) {
@@ -1548,10 +2417,10 @@
       });
     }
 
-    if (filter) {
-      filter.addEventListener('change', loadAdminRequests);
-    }
+    if (filter) filter.addEventListener('change', loadAdminRequests);
 
+    loadedTabs.requests = true;
+    loadedTabs.feedback = true;
     await loadAdminRequests();
     await loadAdminFeedback();
   }

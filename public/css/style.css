@@ -1625,3 +1625,137 @@ body:has(.cookie-agreement:not(.hidden)) #f-wrap { padding-bottom: 130px; }
   body { font-size: 12px; background: #fff; }
   .receipt-print { box-shadow: none; border: 0; padding: 0; }
 }
+
+/* расширенная админ-панель */
+.admin-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0 0 22px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.admin-tab {
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  padding: 9px 16px;
+  background: var(--surface);
+  color: var(--text);
+  font: 700 12.5px/16px var(--font);
+  cursor: pointer;
+  transition: background-color var(--transition), color var(--transition), border-color var(--transition), transform var(--transition);
+}
+
+.admin-tab:hover { border-color: var(--green); color: var(--green-dark); transform: translateY(-1px); }
+.admin-tab.is-active { background: var(--green); border-color: var(--green); color: #fff; box-shadow: 0 8px 18px rgba(28, 122, 76, .2); }
+
+.admin-section[hidden] { display: none !important; }
+.admin-section-title { margin: 0; padding: 0; border: 0; font-size: 18px; }
+.admin-section-title::after { display: none; }
+.admin-hint { color: var(--muted); font-size: 12px; line-height: 1.5; }
+
+.admin-card {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 18px;
+  padding: 16px 18px;
+  margin-bottom: 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  box-shadow: var(--shadow-sm);
+  transition: border-color var(--transition), box-shadow var(--transition);
+}
+
+.admin-card:hover { border-color: #cfe3d6; box-shadow: var(--shadow); }
+.admin-card-main { min-width: 0; flex: 1 1 auto; }
+.admin-card-main h3 { margin: 0 0 6px; font-size: 15.5px; line-height: 1.35; }
+.admin-card-main .meta { margin: 0 0 4px; color: var(--muted); font-size: 12px; }
+.admin-card-actions { flex: 0 0 auto; display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
+.admin-snippet { margin: 6px 0 0; color: var(--text); font-size: 13px; }
+.admin-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  color: var(--text);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: .02em;
+  vertical-align: middle;
+}
+
+.admin-house-card { align-items: center; }
+.admin-house-thumb {
+  width: 92px;
+  height: 92px;
+  flex: 0 0 92px;
+  object-fit: cover;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+}
+.admin-house-thumb-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  font-size: 11px;
+  text-align: center;
+}
+
+.admin-checkbox-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--ink);
+  cursor: pointer;
+}
+.admin-checkbox-label input { width: 16px; height: 16px; accent-color: var(--green); }
+
+.admin-html-editor {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace !important;
+  font-size: 12.5px !important;
+  line-height: 1.55 !important;
+  min-height: 240px !important;
+  white-space: pre;
+}
+
+.admin-html-preview {
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--surface-2);
+  padding: 16px 18px;
+  max-height: 340px;
+  overflow-y: auto;
+}
+.admin-html-preview .admin-preview-title { margin: 0 0 10px; font-size: 19px; }
+.admin-html-preview .news-detail { font-size: 13.5px; }
+.admin-html-preview .news-detail p:first-child { margin-top: 0; }
+
+.admin-docs-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
+.admin-docs-list { display: flex; flex-direction: column; gap: 10px; }
+.admin-doc-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1.2fr) auto;
+  gap: 10px;
+  align-items: end;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--surface-2);
+}
+
+@media (max-width: 760px) {
+  .admin-card { flex-direction: column; }
+  .admin-card-actions { justify-content: flex-start; }
+  .admin-doc-row { grid-template-columns: 1fr; }
+  .admin-docs-head { flex-wrap: wrap; }
+}
