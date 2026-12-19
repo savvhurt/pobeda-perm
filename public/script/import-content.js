@@ -10,9 +10,9 @@ const {
   truncateText,
   sqlDateString,
   rebuildSiteIndex
-} = require('../lib/site-index');
+} = require('../../lib/site-index');
 
-const ROOT = path.join(__dirname, '..');
+const ROOT = path.join(__dirname, '..', '..');
 const CONTENT_SCHEMA = [
   `CREATE TABLE IF NOT EXISTS news (
     id int(10) unsigned NOT NULL AUTO_INCREMENT,

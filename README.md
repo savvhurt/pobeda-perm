@@ -44,10 +44,10 @@ mysql -h <DB_HOST> -P <DB_PORT> -u <DB_USER> -p <DB_NAME> < database.sql
 Импортировать новости, отчётность и дома из статических HTML-страниц (однократно):
 
 ```bash
-node scripts/import-content.js
+node public/script/import-content.js
 ```
 
-Скрипт заполняет таблицы `news`, `documents`, `houses`, `house_documents`, сохраняя прежние ID и адреса страниц, и пересобирает `public/data/site-index.json`. Повторный импорт с очисткой таблиц контента: `node scripts/import-content.js --force`.
+Скрипт заполняет таблицы `news`, `documents`, `houses`, `house_documents`, сохраняя прежние ID и адреса страниц, и пересобирает `public/data/site-index.json`. Повторный импорт с очисткой таблиц контента: `node public/script/import-content.js --force`.
 
 4. Запустить сервер:
 
